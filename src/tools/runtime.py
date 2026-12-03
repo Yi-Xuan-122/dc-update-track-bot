@@ -8,7 +8,8 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import replace
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Mapping
 
 from src.chat.tool_src.custom_tool.DiscordTool import DiscordTool
@@ -28,6 +29,7 @@ from src.tools.models import (
     ToolResultRecord,
     ToolRunOutput,
     ToolSnapshot,
+    ToolSource,
     ToolStatus,
 )
 from src.tools.registry import ToolRegistrationError, ToolRegistry
@@ -38,6 +40,22 @@ log = logging.getLogger(__name__)
 AuthorizationChecker = Callable[
     [ToolContext, ToolPolicy], Awaitable[bool] | bool
 ]
+
+_CANCELLED_TTL = 600.0
+_CANCELLED_MAX = 1024
+
+
+@dataclass
+class _ExecutionState:
+    """单次工具执行的私有状态，只在同一次 execute 调用内有效。"""
+
+    execution_id: str
+    dispatched: bool = False
+
+
+_CURRENT_EXECUTION: ContextVar[_ExecutionState | None] = ContextVar(
+    "tool_execution_state", default=None
+)
 
 
 class ToolRuntime:
@@ -66,7 +84,9 @@ class ToolRuntime:
         self._semaphore = asyncio.Semaphore(tool_settings.global_concurrency)
         self._pending = 0
         self.outcome_unknown_on_cancel = 0
-        self._cancelled_started: set[str] = set()
+        # 键为 (作用域, 调用 ID)，值为过期时间。作用域使用快照 ID
+        # 或 Agent ID，避免不同 Agent 的同名调用串扰。
+        self._cancelled_started: dict[tuple[str, str], float] = {}
         self._started = False
 
     def set_bot(self, bot: Any) -> None:
@@ -234,12 +254,16 @@ class ToolRuntime:
                 content=validation,
             )
         execution_id = uuid.uuid4().hex
-        self._cancelled_started.discard(call.id)
+        scope = context.snapshot_id or context.agent_id
+        self._cancelled_started.pop((scope, call.id), None)
         if not self._enter_pending():
             return _failure(
                 call, ToolStatus.LIMIT_EXCEEDED, "tool_pending_limit", started
             )
-        started_execution = False
+        # 每次执行独享状态对象；handler 通过 ContextVar 在不改变
+        # 调用签名的前提下标记“副作用请求已经发出”。
+        execution_state = _ExecutionState(execution_id=execution_id)
+        context_token = _CURRENT_EXECUTION.set(execution_state)
         try:
             try:
                 async with self._semaphore:
@@ -286,7 +310,10 @@ class ToolRuntime:
                             started,
                         )
                     registration = confirmed
-                    started_execution = True
+                    # 本地工具一旦进入 handler 即可能产生副作用；MCP 工具
+                    # 由 Manager 在真实发送前标记。
+                    if confirmed.definition.source is not ToolSource.MCP:
+                        execution_state.dispatched = True
                     async with asyncio.timeout(self.settings.timeout):
                         output = await registration.handler(
                             call.arguments, context
@@ -294,30 +321,21 @@ class ToolRuntime:
             except TimeoutError:
                 status = (
                     ToolStatus.OUTCOME_UNKNOWN
-                    if registration.policy.effect is not Effect.READ_ONLY
+                    if execution_state.dispatched
+                    and registration.policy.effect is not Effect.READ_ONLY
                     else ToolStatus.TIMEOUT
                 )
                 return _failure(
                     call, status, "tool_timeout", started, execution_id
                 )
             except asyncio.CancelledError:
-                # 取消必须向上传播；已发出副作用的调用不能伪装成普通失败。
+                # 取消必须向上传播；只有已经发出副作用请求的调用才标记
+                # 结果未知，等待配额或授权的阶段仍属于尚未执行。
                 if (
-                    started_execution
+                    execution_state.dispatched
                     and registration.policy.effect is not Effect.READ_ONLY
                 ):
-                    self.outcome_unknown_on_cancel += 1
-                    self._cancelled_started.add(call.id)
-                    log.warning(
-                        "工具执行被取消，副作用结果未知 tool=%s execution=%s",
-                        call.name,
-                        execution_id,
-                        extra={
-                            "event": "tool_cancelled_outcome_unknown",
-                            "tool": call.name,
-                            "execution_id": execution_id,
-                        },
-                    )
+                    self._record_cancelled(scope, call.id, call.name, execution_id)
                 raise
             except Exception as exc:
                 log.warning(
@@ -328,7 +346,8 @@ class ToolRuntime:
                 )
                 status = (
                     ToolStatus.OUTCOME_UNKNOWN
-                    if registration.policy.effect is not Effect.READ_ONLY
+                    if execution_state.dispatched
+                    and registration.policy.effect is not Effect.READ_ONLY
                     else ToolStatus.EXECUTION_ERROR
                 )
                 return _failure(
@@ -358,6 +377,7 @@ class ToolRuntime:
                 provider_id=call.provider_id,
             )
         finally:
+            _CURRENT_EXECUTION.reset(context_token)
             self._leave_pending()
 
     async def _recheck_authorization(
@@ -419,12 +439,54 @@ class ToolRuntime:
             )
         return tuple(valid), rejected
 
-    def consume_cancelled_started(self, call_id: str) -> bool:
-        """返回并在取消后消费“已开始执行”的标记。"""
+    def _mark_dispatched(self) -> None:
+        """由 MCP 调用路径在真实发送请求前标记本次执行。"""
 
-        if call_id in self._cancelled_started:
-            self._cancelled_started.discard(call_id)
-            return True
+        state = _CURRENT_EXECUTION.get()
+        if state is not None:
+            state.dispatched = True
+
+    def _record_cancelled(
+        self, scope: str, call_id: str, tool_name: str, execution_id: str
+    ) -> None:
+        self.outcome_unknown_on_cancel += 1
+        now = time.monotonic()
+        self._prune_cancelled(now)
+        self._cancelled_started[(scope, call_id)] = now + _CANCELLED_TTL
+        log.warning(
+            "工具执行被取消，副作用结果未知 tool=%s execution=%s",
+            tool_name,
+            execution_id,
+            extra={
+                "event": "tool_cancelled_outcome_unknown",
+                "tool": tool_name,
+                "execution_id": execution_id,
+            },
+        )
+
+    def _prune_cancelled(self, now: float) -> None:
+        for key, expires_at in list(self._cancelled_started.items()):
+            if expires_at <= now:
+                self._cancelled_started.pop(key, None)
+        while len(self._cancelled_started) > _CANCELLED_MAX:
+            self._cancelled_started.pop(next(iter(self._cancelled_started)))
+
+    def consume_cancelled_started(
+        self, call_id: str, scope: str | None = None
+    ) -> bool:
+        """消费“已发出副作用但被取消”的标记。
+
+        scope 应为 Agent 快照 ID 或 Agent ID；不传时只在旧调用方中
+        按调用 ID 匹配，新代码应始终传入作用域。
+        """
+
+        self._prune_cancelled(time.monotonic())
+        if scope is not None:
+            return self._cancelled_started.pop((scope, call_id), None) is not None
+        for key in list(self._cancelled_started):
+            if key[1] == call_id:
+                self._cancelled_started.pop(key, None)
+                return True
         return False
 
     def _on_mcp_state(self, server_id: str, state: Any) -> None:
@@ -444,9 +506,19 @@ class ToolRuntime:
                 _tool_name: str = spec.name,
                 _effect: Effect = spec.policy.effect,
                 _version: str = spec.version,
+                _policy: ToolPolicy = spec.policy,
             ) -> ToolRunOutput:
                 if self.mcp is None:
                     raise MCPClientError("MCP 管理器不可用")
+
+                async def recheck() -> bool:
+                    return await self._recheck_authorization(context, _policy)
+
+                authorize = (
+                    recheck
+                    if _policy.authority is Authority.CALLER_AUTHORITY
+                    else None
+                )
                 try:
                     output = await self.mcp.call(
                         _server_id,
@@ -454,15 +526,21 @@ class ToolRuntime:
                         dict(arguments),
                         effect=_effect,
                         expected_version=_version,
+                        authorize=authorize,
+                        on_dispatch=self._mark_dispatched,
                     )
                 except MCPClientError as exc:
                     status = (
-                        ToolStatus.OUTCOME_UNKNOWN
-                        if exc.outcome_unknown
+                        ToolStatus.ACCESS_DENIED
+                        if exc.denied
                         else (
-                            ToolStatus.EXECUTION_ERROR
-                            if exc.permanent
-                            else ToolStatus.UNAVAILABLE
+                            ToolStatus.OUTCOME_UNKNOWN
+                            if exc.outcome_unknown
+                            else (
+                                ToolStatus.EXECUTION_ERROR
+                                if exc.permanent
+                                else ToolStatus.UNAVAILABLE
+                            )
                         )
                     )
                     return ToolRunOutput(

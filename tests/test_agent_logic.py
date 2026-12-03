@@ -11,6 +11,7 @@ from src.agent.service import AgentService
 from src.config import AgentSettings
 from src.llm.types import (
     FinishReason,
+    ImagePart,
     LLMResponse,
     Message,
     Role,
@@ -150,6 +151,44 @@ async def test_native_tool_batch_is_serial_by_default() -> None:
     assert result.state is AgentState.COMPLETED
     assert result.tool_calls == 2
     assert tools.max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_rejects_images_over_total_budget() -> None:
+    class ImageTools(FakeTools):
+        async def execute(self, call, context, snapshot) -> ToolResultRecord:
+            self.executed.append(call.name)
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=ToolStatus.SUCCESS,
+                content="ok",
+                images=(
+                    ImagePart(data=b"x" * 700, mime_type="image/png"),
+                    ImagePart(data=b"y" * 700, mime_type="image/png"),
+                ),
+            )
+
+    class ImageLLM(FakeLLM):
+        media = SimpleNamespace(
+            settings=SimpleNamespace(max_agent_bytes=1000)
+        )
+
+    service = AgentService(
+        ImageLLM([tool_response(), text_response()]),
+        ImageTools(),
+        AgentSettings(max_tool_rounds=4),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+    assert len(result.tool_results[0].images) == 1
+    assert "agent_budget" in result.tool_results[0].content
 
 
 @pytest.mark.asyncio

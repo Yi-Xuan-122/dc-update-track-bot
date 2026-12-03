@@ -10,7 +10,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from src.llm.media import validate_public_url
+from src.llm.media import require_identity_encoding, validate_public_url
 from src.llm.pinned import PinnedTransport
 from src.llm.types import LLMError
 
@@ -53,6 +53,10 @@ async def fetch_limited(
     ) as client:
         current = url
         deadline = time.monotonic() + timeout
+        request_headers = dict(headers or {})
+        # 禁止压缩协商，避免 HTTPX 解压后再按 chunk_size 切分；
+        # chunk_size 只限制调用者收到的块大小，不限制解压器分配量。
+        request_headers["Accept-Encoding"] = "identity"
         for _ in range(max_redirects + 1):
             try:
                 validate_public_url(current)
@@ -64,7 +68,7 @@ async def fetch_limited(
             try:
                 async with asyncio.timeout(remaining):
                     async with client.stream(
-                        "GET", current, headers=dict(headers or {})
+                        "GET", current, headers=request_headers
                     ) as response:
                         if response.status_code in _REDIRECTS:
                             location = response.headers.get("location")
@@ -77,6 +81,10 @@ async def fetch_limited(
                                 f"HTTP 状态码: {response.status_code}",
                                 response.status_code,
                             )
+                        try:
+                            require_identity_encoding(response.headers)
+                        except LLMError as exc:
+                            raise FetchError(str(exc)) from exc
                         declared = _declared_length(response.headers)
                         if declared is not None and declared > max_bytes:
                             raise FetchError("下载超过大小上限")

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from mcp.types import Tool
 
 from src.config import MCPSettings
 from src.mcp.client import MCPClientError, MCPSession
@@ -12,8 +13,8 @@ from src.mcp.config import (
     MCPServerConfig,
     load_mcp_config,
 )
-from src.mcp.manager import MCPManager, MCPServerRuntime, MCPServerState
-from src.tools.models import Effect
+from src.mcp.manager import MCPManager, MCPServerRuntime, MCPServerState, _version
+from src.tools.models import Authority, Effect, ToolPolicy
 
 
 def write_config(tmp_path: Path, data: dict) -> Path:
@@ -186,3 +187,23 @@ async def test_read_only_mcp_failure_is_not_outcome_unknown() -> None:
     with pytest.raises(MCPClientError) as write_error:
         await session.call_tool("x", {}, effect=Effect.WRITE)
     assert write_error.value.outcome_unknown is True
+
+
+def test_tool_version_is_stable_without_definition_change() -> None:
+    tool = Tool(
+        name="search",
+        description="search",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    policy = ToolPolicy(
+        authority=Authority.CALLER_AUTHORITY,
+        effect=Effect.READ_ONLY,
+    )
+    first = _version(tool, policy)
+    assert _version(tool, policy) == first
+
+    changed = ToolPolicy(
+        authority=Authority.CALLER_AUTHORITY,
+        effect=Effect.WRITE,
+    )
+    assert _version(tool, changed) != first

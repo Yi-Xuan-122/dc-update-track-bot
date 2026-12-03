@@ -96,7 +96,13 @@ class MediaService:
                 )
             try:
                 async with asyncio.timeout(remaining):
-                    async with self._client.stream("GET", current) as response:
+                    # 禁用自动压缩协商，并在读取正文前拒绝非 identity 编码，
+                    # 避免 HTTPX 在解压阶段先行分配未受限的缓冲区。
+                    async with self._client.stream(
+                        "GET",
+                        current,
+                        headers={"Accept-Encoding": "identity"},
+                    ) as response:
                         if response.status_code in _REDIRECTS:
                             location = response.headers.get("location")
                             if not location:
@@ -114,6 +120,7 @@ class MediaService:
                                 retryable=response.status_code == 429
                                 or response.status_code >= 500,
                             )
+                        require_identity_encoding(response.headers)
                         declared = _declared_length(response.headers)
                         if (
                             declared is not None
@@ -269,6 +276,21 @@ def validate_image_bytes(data: bytes, mime_type: str, max_bytes: int) -> str:
         raise LLMError("图片格式不在白名单", category="media")
     _verify_image(data, actual)
     return actual
+
+
+def require_identity_encoding(headers: Mapping[str, str]) -> None:
+    """拒绝非 identity 的 Content-Encoding。
+
+    应用层的大小限制无法约束 HTTP 解压器内部缓冲区，因此 V1 直接
+    要求服务器返回未压缩正文。
+    """
+
+    raw = headers.get("content-encoding", "")
+    encodings = [item.strip().lower() for item in raw.split(",") if item.strip()]
+    if any(item != "identity" for item in encodings):
+        raise LLMError(
+            "响应使用了不被接受的压缩编码", category="media"
+        )
 
 
 def _declared_length(headers: Mapping[str, str]) -> int | None:

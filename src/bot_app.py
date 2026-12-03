@@ -185,12 +185,27 @@ class MyBot(commands.Bot):
             await result
         return current
 
+    def _track_task(self, task: asyncio.Task[Any]) -> None:
+        self._retiring.add(task)
+        task.add_done_callback(self._discard_task)
+
+    def _discard_task(self, task: asyncio.Task[Any]) -> None:
+        self._retiring.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            log.error(
+                "后台退役任务失败 error=%s",
+                type(error).__name__,
+                extra={"event": "retire_task_failed"},
+                exc_info=error,
+            )
+
     def _schedule_retire(self, cog: Any, tools: ToolRuntime | None) -> None:
         if cog is None and tools is None:
             return
-        task = asyncio.create_task(self._retire(cog, tools))
-        self._retiring.add(task)
-        task.add_done_callback(self._retiring.discard)
+        self._track_task(asyncio.create_task(self._retire(cog, tools)))
 
     async def _retire(self, cog: Any, tools: ToolRuntime | None) -> None:
         try:
@@ -210,6 +225,37 @@ class MyBot(commands.Bot):
                     "旧代际 ToolRuntime 退役失败",
                     extra={"event": "tools_retire_failed"},
                 )
+
+    async def _close_candidates(self, candidates: list[Any]) -> None:
+        for candidate in candidates:
+            close = getattr(candidate, "close", None)
+            if close is None:
+                continue
+            try:
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception(
+                    "候选资源关闭失败",
+                    extra={"event": "candidate_close_failed"},
+                )
+
+    async def _run_cleanup(self, coro: Any) -> None:
+        """在取消路径中仍尝试完成清理，并继续传播取消。"""
+
+        task = asyncio.create_task(coro)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self._track_task(task)
+            raise
+        except Exception:
+            log.exception(
+                "清理任务失败", extra={"event": "l2_cleanup_failed"}
+            )
 
     async def _prepare_l2(self, prepared: Any) -> tuple[Any, Any, Any, ToolRuntime]:
         candidate = prepared.candidate
@@ -251,17 +297,18 @@ class MyBot(commands.Bot):
                 if new_summary.llm is None:
                     raise ConfigError("Summary 新代际初始化失败")
             return new_chat, new_summary, old_tools, target_tools
-        except Exception:
-            if new_chat is not None:
-                await new_chat.close()
-            if new_summary is not None:
-                await new_summary.close()
-            if new_tools is not None:
-                await new_tools.close()
+        except BaseException:
+            candidates = [
+                item
+                for item in (new_chat, new_summary, new_tools)
+                if item is not None
+            ]
+            if candidates:
+                await self._run_cleanup(self._close_candidates(candidates))
             raise
 
     async def _apply_l2(self, prepared: Any) -> None:
-        if self._retiring:
+        if any(not task.done() for task in self._retiring):
             raise ConfigError("上一代服务尚未释放，拒绝新的 L2 切换")
         previous_config = self.config
         new_chat, new_summary, old_tools, target_tools = await self._prepare_l2(
@@ -269,6 +316,7 @@ class MyBot(commands.Bot):
         )
         old_chat: Any = None
         old_summary: Any = None
+        installed: list[str] = []
         tools_switched = False
         try:
             old_chat = await self._detach_cog("LLM_Chat")
@@ -277,10 +325,12 @@ class MyBot(commands.Bot):
                 result = self.add_cog(new_summary)
                 if inspect.isawaitable(result):
                     await result
+                installed.append("summarizerCog")
             if new_chat is not None:
                 result = self.add_cog(new_chat)
                 if inspect.isawaitable(result):
                     await result
+                installed.append("LLM_Chat")
             if target_tools is not old_tools:
                 old_tools.release_discord_tool()
                 target_tools.claim_discord_tool()
@@ -292,40 +342,97 @@ class MyBot(commands.Bot):
             self.apply_settings(prepared.candidate)
             publish(prepared)
             self.config = prepared.candidate
-        except Exception:
-            self.tools = old_tools
-            if tools_switched:
-                target_tools.release_discord_tool()
-                old_tools.claim_discord_tool()
-                target_tools.on_mcp_state = None
+        except BaseException:
+            rollback = asyncio.create_task(
+                self._rollback_l2(
+                    previous_config=previous_config,
+                    old_tools=old_tools,
+                    target_tools=target_tools,
+                    tools_switched=tools_switched,
+                    old_chat=old_chat,
+                    old_summary=old_summary,
+                    new_chat=new_chat,
+                    new_summary=new_summary,
+                    installed=tuple(installed),
+                )
+            )
             try:
-                self.apply_settings(previous_config)
+                await asyncio.shield(rollback)
+            except asyncio.CancelledError:
+                # 回滚任务继续在后台完成，当前取消继续传播。
+                self._track_task(rollback)
+                raise
             except Exception:
                 log.exception(
-                    "L2 配置回滚失败",
+                    "L2 回滚任务失败",
                     extra={"event": "config_l2_rollback_failed"},
                 )
-            await self._remove_cog_if_loaded("summarizerCog")
-            await self._remove_cog_if_loaded("LLM_Chat")
-            if old_summary is not None:
-                result = self.add_cog(old_summary)
-                if inspect.isawaitable(result):
-                    await result
-            if old_chat is not None:
-                result = self.add_cog(old_chat)
-                if inspect.isawaitable(result):
-                    await result
-            if new_summary is not None:
-                await new_summary.close()
-            if new_chat is not None:
-                await new_chat.close()
-            if target_tools is not old_tools:
-                await target_tools.close()
             raise
         self._schedule_retire(
             old_chat, old_tools if target_tools is not old_tools else None
         )
         self._schedule_retire(old_summary, None)
+        self._refresh_mcp_health()
+
+    async def _rollback_l2(
+        self,
+        *,
+        previous_config: AppConfig,
+        old_tools: ToolRuntime,
+        target_tools: ToolRuntime,
+        tools_switched: bool,
+        old_chat: Any,
+        old_summary: Any,
+        new_chat: Any,
+        new_summary: Any,
+        installed: tuple[str, ...],
+    ) -> None:
+        """只回滚已经实际完成的状态变更，候选资源只关闭一次。"""
+
+        self.tools = old_tools
+        if tools_switched:
+            target_tools.release_discord_tool()
+            old_tools.claim_discord_tool()
+            target_tools.on_mcp_state = None
+        try:
+            self.apply_settings(previous_config)
+        except Exception:
+            log.exception(
+                "L2 配置回滚失败",
+                extra={"event": "config_l2_rollback_failed"},
+            )
+        for name, cog in (("LLM_Chat", new_chat), ("summarizerCog", new_summary)):
+            if name not in installed:
+                continue
+            if self.get_cog(name) is not cog:
+                continue
+            try:
+                result = self.remove_cog(name)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                log.exception(
+                    "L2 新 Cog 移除失败",
+                    extra={"event": "config_l2_remove_failed", "cog": name},
+                )
+        for name, cog in (("LLM_Chat", old_chat), ("summarizerCog", old_summary)):
+            if cog is None or self.get_cog(name) is not None:
+                continue
+            try:
+                result = self.add_cog(cog)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                log.exception(
+                    "L2 旧 Cog 恢复失败",
+                    extra={"event": "config_l2_restore_failed", "cog": name},
+                )
+        candidates: list[Any] = [new_chat, new_summary]
+        if target_tools is not old_tools:
+            candidates.append(target_tools)
+        await self._close_candidates(
+            [item for item in candidates if item is not None]
+        )
         self._refresh_mcp_health()
 
     async def sync_llm_related_cogs(self, force_reload: bool = False) -> None:

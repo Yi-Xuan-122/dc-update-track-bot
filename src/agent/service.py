@@ -7,6 +7,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, replace
+from typing import Any
 
 from src.agent.models import (
     TRANSITIONS,
@@ -291,6 +292,7 @@ class AgentService:
                     for index, call in pending[len(executed) :]:
                         batch[index] = _not_started_record(call)
                 completed = [record for record in batch if record is not None]
+                completed = self._admit_batch_images(records, completed)
                 records.extend(completed)
                 state = _advance(state, AgentState.TOOL_RESULT)
                 messages.append(
@@ -425,12 +427,51 @@ class AgentService:
             async with asyncio.timeout(remaining):
                 return await self.tools.execute(call, context, snapshot)
         except TimeoutError:
-            # 外层总时限到达；查询 ToolRuntime 是否已经进入 handler。
+            # 外层总时限到达；查询 ToolRuntime 是否已经发出副作用请求。
             consume = getattr(self.tools, "consume_cancelled_started", None)
-            started = bool(consume(call.id)) if consume is not None else False
+            scope = context.snapshot_id or context.agent_id
+            if consume is None:
+                started = False
+            else:
+                try:
+                    started = bool(consume(call.id, scope))
+                except TypeError:
+                    started = bool(consume(call.id))
             if not started:
                 return _not_started_record(call)
             return _deadline_record(call, self._tool_is_read_only(call.name))
+
+    def _admit_batch_images(
+        self,
+        existing: list[ToolResultRecord],
+        batch: list[ToolResultRecord],
+    ) -> list[ToolResultRecord]:
+        """在结果进入 Agent 前检查单 Agent 累计图片预算。"""
+
+        media = getattr(self.llm, "media", None)
+        settings = getattr(media, "settings", None)
+        limit = int(getattr(settings, "max_agent_bytes", 32 * 1024 * 1024))
+        used = sum(_image_bytes(record) for record in existing)
+        admitted: list[ToolResultRecord] = []
+        for record in batch:
+            kept: list[Any] = []
+            rejected = False
+            for image in record.images:
+                size = len(image.data or b"")
+                if size > 0 and used + size > limit:
+                    rejected = True
+                    continue
+                used += size
+                kept.append(image)
+            if rejected:
+                record = replace(
+                    record,
+                    images=tuple(kept),
+                    content=record.content
+                    + "\n[images rejected: agent_budget]",
+                )
+            admitted.append(record)
+        return admitted
 
     def _tool_is_read_only(self, name: str) -> bool:
         checker = getattr(self.tools, "is_read_only", None)
@@ -513,7 +554,7 @@ class AgentService:
                     )
                 else:
                     used = used_in_request
-                delay = min(2 ** (used - 1), 30.0)
+                delay = _retry_delay(exc, used)
                 remaining = deadline - time.monotonic()
                 if remaining <= delay:
                     raise AgentError("Agent 总时限已到", code="agent_timeout") from exc
@@ -539,6 +580,18 @@ def _deadline_result(
 @dataclass
 class _RetryBudget:
     remaining: int
+
+
+def _retry_delay(error: LLMError, used: int) -> float:
+    """优先尊重上游 Retry-After，缺失时使用有上限的指数退避。"""
+
+    if error.retry_after is not None:
+        return max(0.0, error.retry_after)
+    return min(2.0 ** (used - 1), 30.0)
+
+
+def _image_bytes(record: ToolResultRecord) -> int:
+    return sum(len(image.data or b"") for image in record.images)
 
 
 def _advance(current: AgentState, target: AgentState) -> AgentState:

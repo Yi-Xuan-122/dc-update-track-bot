@@ -6,7 +6,13 @@ import pytest
 from PIL import Image
 
 from src.config import LLMSettings, MediaSettings
-from src.llm.media import MediaBlob, MediaService, sniff_mime, validate_public_url
+from src.llm.media import (
+    MediaBlob,
+    MediaService,
+    require_identity_encoding,
+    sniff_mime,
+    validate_public_url,
+)
 from src.llm.pinned import is_public_ip
 from src.llm.service import LLMService
 from src.llm.types import (
@@ -56,6 +62,15 @@ def test_sniff_mime_signatures() -> None:
     assert sniff_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
     assert sniff_mime(b"\x00\x00\x00\x18ftypheic") == "image/heic"
     assert sniff_mime(b"not an image") is None
+
+
+def test_identity_encoding_is_required() -> None:
+    require_identity_encoding({})
+    require_identity_encoding({"content-encoding": "identity"})
+    with pytest.raises(LLMError):
+        require_identity_encoding({"content-encoding": "gzip"})
+    with pytest.raises(LLMError):
+        require_identity_encoding({"content-encoding": "gzip, br"})
 
 
 def test_media_cache_replacement_does_not_double_count() -> None:

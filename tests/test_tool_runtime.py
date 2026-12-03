@@ -163,3 +163,25 @@ async def test_tool_images_are_admitted_before_record() -> None:
     assert result.status is ToolStatus.SUCCESS
     assert result.images == ()
     assert "images rejected" in result.content
+
+
+@pytest.mark.asyncio
+async def test_cancelled_side_effect_is_scoped_to_agent() -> None:
+    runtime = ToolRuntime(ToolSettings(), MCPSettings())
+
+    async def handler(arguments, context):
+        await asyncio.Event().wait()
+        return ToolRunOutput(content="never")
+
+    _register(runtime, handler, effect=Effect.WRITE)
+    context = _context()
+    task = asyncio.create_task(
+        runtime.execute(ToolCall(id="c1", name="probe", arguments={}), context)
+    )
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert runtime.consume_cancelled_started("c1", "other-agent") is False
+    assert runtime.consume_cancelled_started("c1", context.agent_id) is True
+    assert runtime.consume_cancelled_started("c1", context.agent_id) is False

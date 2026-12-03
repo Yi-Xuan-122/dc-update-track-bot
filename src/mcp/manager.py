@@ -108,6 +108,8 @@ class MCPManager:
                 ) as session:
                     runtime.session = session
                     await self._set_state(runtime, MCPServerState.DISCOVERING)
+                    # 连接代际只在建立新会话时递增，用于区分会话切换；
+                    # 周期性发现不改变连接代际。
                     runtime.generation += 1
                     specs = await self._discover(runtime, session)
                     runtime.tools = specs
@@ -120,7 +122,8 @@ class MCPManager:
                         await asyncio.sleep(self.settings.discovery_interval)
                         if self._stop.is_set():
                             break
-                        runtime.generation += 1
+                        # 周期发现不改变连接代际；工具定义版本由
+                        # 定义与策略内容计算，无变化时保持稳定。
                         specs = await self._discover(runtime, session)
                         runtime.tools = specs
                         await self._notify(runtime)
@@ -191,7 +194,7 @@ class MCPManager:
                     description=tool.description or tool.name,
                     input_schema=schema,
                     policy=policy,
-                    version=_version(tool, policy, runtime.generation),
+                    version=_version(tool, policy),
                 )
             )
             if len(specs) >= self.settings.max_tools_per_server:
@@ -224,6 +227,8 @@ class MCPManager:
         *,
         effect: Effect | None = None,
         expected_version: str | None = None,
+        authorize: Callable[[], Awaitable[bool] | bool] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> MCPCallOutput:
         runtime = self._runtimes.get(server_id)
         if runtime is None:
@@ -246,9 +251,22 @@ class MCPManager:
                     raise MCPClientError(
                         "MCP 工具定义已变化", permanent=True
                     )
+            # 调用者授权必须在获得该 Server 执行配额后复核；等待配额
+            # 期间权限可能被撤销，进入 Manager 之前的检查不再充分。
+            if authorize is not None:
+                allowed = authorize()
+                if inspect.isawaitable(allowed):
+                    allowed = await allowed
+                if not allowed:
+                    raise MCPClientError(
+                        "调用者权限已失效", permanent=True, denied=True
+                    )
             session = runtime.session
             if session is None:
                 raise MCPClientError("MCP 会话不可用", retryable=True)
+            # 从这里开始请求可能已经离开进程，副作用结果不再可确定。
+            if on_dispatch is not None:
+                on_dispatch()
             return await session.call_tool(
                 tool_name, arguments, effect=effect
             )
@@ -319,13 +337,14 @@ def _policy(config: MCPServerConfig, tool_name: str) -> ToolPolicy:
     )
 
 
-def _version(tool: Tool, policy: ToolPolicy, generation: int) -> str:
+def _version(tool: Tool, policy: ToolPolicy) -> str:
+    # 版本只由工具定义与授权策略决定。连接代际变化或周期性发现
+    # 不改变工具身份，避免无变化刷新使已有快照失效。
     payload = json.dumps(
         {
             "name": tool.name,
             "description": tool.description,
             "inputSchema": tool.input_schema,
-            "generation": generation,
             "authority": policy.authority.value,
             "effect": policy.effect.value,
             "allowed_in_dm": policy.allowed_in_dm,

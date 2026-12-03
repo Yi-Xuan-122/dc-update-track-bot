@@ -97,6 +97,8 @@
     docker-compose down
     ```
     使用 `-v` 选项会删除数据库数据卷，请谨慎操作：`docker-compose down -v`。
+    日志输出设备阻塞时，应用会在配置的 `flush_timeout` 后放弃等待；
+    容器由 `stop_grace_period: 30s` 强制结束，避免进程无限期停留。
 
 ## 🏛️ 核心架构升级 (新版)
 

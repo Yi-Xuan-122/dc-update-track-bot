@@ -39,12 +39,14 @@ class MCPClientError(Exception):
         retryable: bool = False,
         permanent: bool = False,
         outcome_unknown: bool = False,
+        denied: bool = False,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.retryable = retryable
         self.permanent = permanent
         self.outcome_unknown = outcome_unknown
+        self.denied = denied
 
 
 @dataclass(frozen=True)

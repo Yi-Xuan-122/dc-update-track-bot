@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextvars
 import datetime
 import json
@@ -402,12 +403,14 @@ class LoggingRuntime:
             return
         self._stop.set()
         deadline = time.monotonic() + self.config.flush_timeout
+        abandoned = False
         if self._flusher is not None:
             self._flusher.join(max(0.0, deadline - time.monotonic()))
         for worker in self._workers:
             remaining = max(0.0, deadline - time.monotonic())
             if not worker.stop(remaining):
                 self.lost_on_shutdown += worker.source.qsize()
+                abandoned = True
         root = logging.getLogger()
         root.removeHandler(self.routing)
         # 无论 Worker 是否全部退出，Handler 的 flush/close 都可能在
@@ -419,8 +422,16 @@ class LoggingRuntime:
         )
         closer.start()
         closer.join(max(0.0, deadline - time.monotonic()))
+        if closer.is_alive():
+            abandoned = True
         self._workers.clear()
         self.started = False
+        if abandoned:
+            # 解释器退出时标准库还会再次调用 logging.shutdown()，它可能
+            # 重新获取仍被后台线程持有的 Handler 锁。应用已经完成有界
+            # 关闭，这里移除标准库注册，避免退出阶段再次阻塞。
+            # 无法可靠中断阻塞的 OS I/O；进程级退出仍由容器停止期限兜底。
+            atexit.unregister(logging.shutdown)
 
     def _close_handlers(self) -> None:
         handlers, self._handlers = self._handlers, []

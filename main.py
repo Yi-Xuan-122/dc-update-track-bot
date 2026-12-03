@@ -54,6 +54,8 @@ def main() -> int:
             return 1
         return 0
     finally:
+        # 日志运行时内部使用有界关闭；仍可能阻塞的 OS I/O 由容器
+        # 的 stop_grace_period 兜底，不在此处强制终止进程。
         runtime.shutdown()
 
 

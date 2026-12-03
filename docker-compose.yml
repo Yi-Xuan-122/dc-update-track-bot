@@ -5,6 +5,9 @@ services:
       dockerfile: .devcontainer/Dockerfile
     container_name: discord_bot_app
     restart: unless-stopped
+    # 日志 Handler 可能阻塞在无法中断的 OS I/O 上；应用层已经
+    # 完成有界关闭，最终由容器停止期限强制结束进程。
+    stop_grace_period: 30s
     env_file:
       - .env
     volumes:
