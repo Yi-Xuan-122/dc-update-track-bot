@@ -482,3 +482,111 @@ async def test_draw_deadline_covers_input_reads() -> None:
         await service.draw_once(1)
 
     assert repository.fail_calls == 1
+
+
+async def test_true_random_deadline_allows_pseudo_fallback_commit() -> None:
+    from src.lottery.models import EntryRecord, Prize
+    from src.lottery.repository import DrawInputs
+
+    event = make_event(
+        lifecycle=LotteryLifecycle.DRAWING,
+        random_mode=RandomMode.TRUE,
+        winners_count=2,
+    )
+
+    class Repository:
+        def __init__(self) -> None:
+            self.fail_calls = 0
+            self.commit_calls = 0
+
+        async def claim_draw(
+            self,
+            _lottery_id: int,
+            _now: datetime.datetime,
+            _token: str,
+            max_attempts: int | None = None,
+        ) -> bool:
+            return True
+
+        async def get_event(self, _lottery_id: int) -> LotteryEvent:
+            return event
+
+        async def load_draw_inputs(self, _lottery_id: int) -> Any:
+            return DrawInputs(
+                event=event,
+                prizes=(Prize(1, "A"), Prize(2, "B")),
+                entries=(
+                    EntryRecord(99, True),
+                    EntryRecord(100, True),
+                ),
+            )
+
+        async def commit_draw(self, *_args: Any, **_kwargs: Any) -> bool:
+            self.commit_calls += 1
+            return True
+
+        async def fail_draw(self, *_args: Any) -> Any:
+            self.fail_calls += 1
+            return False, 1
+
+    async def slow_random(_minimum: int, _maximum: int) -> int:
+        await asyncio.sleep(10)
+        return 1
+
+    repository = Repository()
+    service = LotteryService(
+        repository,  # type: ignore[arg-type]
+        lambda: SimpleNamespace(
+            delivery_attempts=3,
+            delivery_concurrency=2,
+            delivery_send_timeout=1.0,
+            retry_initial=1.0,
+            retry_max=10.0,
+            draw_attempts=3,
+            draw_timeout=1.0,
+            preview_ttl=3600.0,
+            preview_limit=10,
+        ),
+        clock=lambda: datetime.datetime(
+            2026, 4, 1, 12, 0, tzinfo=UTC_PLUS_8
+        ),
+        random_source=slow_random,
+    )
+
+    report = await service.draw_once(1)
+
+    assert report is not None
+    assert report.used_pseudo_fallback is True
+    assert report.committed is True
+    assert repository.commit_calls == 1
+    assert repository.fail_calls == 0
+
+
+async def test_send_query_embeds_keeps_every_message_ephemeral() -> None:
+    import discord
+
+    from src.lottery.command import send_query_embeds
+
+    class Followup:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def send(self, **kwargs: Any) -> None:
+            self.calls.append(kwargs)
+
+    followup = Followup()
+    interaction = SimpleNamespace(followup=followup)
+    embeds = [
+        discord.Embed(title="A", description="a" * 3000),
+        discord.Embed(title="B", description="b" * 3000),
+        discord.Embed(title="C", description="c" * 1000),
+    ]
+
+    await send_query_embeds(interaction, embeds)
+
+    assert len(followup.calls) == 2
+    assert all(call.get("ephemeral") is True for call in followup.calls)
+    assert (
+        sum(len(call["embeds"]) for call in followup.calls) == len(embeds)
+    )
+

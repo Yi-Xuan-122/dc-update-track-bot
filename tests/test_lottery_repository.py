@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+from typing import Any, Sequence
 
 import pytest
 
@@ -731,6 +732,110 @@ async def test_drawn_missing_plan_is_isolated_not_rebuilt() -> None:
     )
 
 
+async def test_missing_plan_failure_survives_delivery_aggregation() -> None:
+    drawn = make_event_row(status="drawn")
+    delivering = make_event_row(
+        status="delivering",
+        delivery_status="failed",
+        error_code="delivery_plan_missing",
+        error_stage="delivery",
+    )
+    cursor = ScriptedCursor(
+        True,
+        one_results=[drawn, {"delivery_count": 0}, delivering],
+        all_results=[[]],
+    )
+    repository, _database = make_repo(cursor)
+
+    await repository.begin_delivery(1, [make_spec()])
+    aggregate = await repository.refresh_delivery_status(1, utc8(12))
+
+    assert aggregate.value == "failed"
+    lifecycle_updates = [
+        (sql, params)
+        for sql, params in cursor.executed
+        if "SET status = %s, state_version = state_version + 1" in sql
+    ]
+    lifecycle_update = lifecycle_updates[-1]
+    assert lifecycle_update[1][0] == "finished"
+    assert lifecycle_update[1][1] == "delivery_plan_missing"
+    assert lifecycle_update[1][2] == "delivery"
+    assert any(
+        "UPDATE lottery_events SET finished_at" in sql
+        for sql, _ in cursor.executed
+    )
+    assert not any(
+        "UPDATE lottery_events SET delivery_status = %s" in sql
+        and params[0] == "not_applicable"
+        for sql, params in cursor.executed
+    )
+
+
+class EntryPublicationCursor(ScriptedCursor):
+    """按 UPDATE 的截止时间条件模拟行级隔离。"""
+
+    def __init__(self, event_row: dict[str, Any], records: list[dict[str, Any]]) -> None:
+        super().__init__(True, one_results=[event_row])
+        self.records = records
+
+    async def execute(self, sql: str, params: Sequence[Any] | None = None) -> None:
+        normalized = " ".join(str(sql).split())
+        self.executed.append((normalized, tuple(params or ())))
+        if normalized.startswith("UPDATE lottery_deliveries"):
+            values = tuple(params or ())
+            target = values[0]
+            lottery_id = values[1]
+            delivery_type = values[2]
+            statuses = set(values[3:6])
+            cutoff = values[6]
+            affected = 0
+            for record in self.records:
+                if (
+                    record["lottery_id"] == lottery_id
+                    and record["delivery_type"] == delivery_type
+                    and record["status"] in statuses
+                    and record["updated_at"] <= cutoff
+                ):
+                    record["status"] = target
+                    affected += 1
+            self.rowcount = affected
+            return
+        self.rowcount = (
+            1
+            if normalized.startswith(("INSERT", "UPDATE", "DELETE"))
+            else 0
+        )
+
+
+async def test_isolate_only_expired_entry_publication() -> None:
+    event_row = make_event_row(status="active")
+    old_record = {
+        "lottery_id": 1,
+        "delivery_type": DeliveryType.ENTRY_PUBLICATION.value,
+        "status": "pending",
+        "updated_at": datetime.datetime(2026, 4, 1, 3, 0),
+    }
+    new_record = {
+        "lottery_id": 1,
+        "delivery_type": DeliveryType.ENTRY_PUBLICATION.value,
+        "status": "pending",
+        "updated_at": datetime.datetime(2026, 4, 1, 3, 59, 30),
+    }
+    cursor = EntryPublicationCursor(event_row, [old_record, new_record])
+    repository = LotteryRepository(  # type: ignore[arg-type]
+        FakeDatabase(cursor)
+    )
+
+    isolated = await repository.isolate_stale_entry_publication(
+        1, utc8(12), 60.0
+    )
+
+    assert isolated is True
+    assert old_record["status"] == "unknown"
+    assert new_record["status"] == "pending"
+
+
+
 async def test_begin_publish_rechecks_expiry_after_lock() -> None:
     row = make_event_row(
         preview_expires_at=datetime.datetime(2026, 4, 1, 4, 0)
@@ -834,9 +939,18 @@ async def test_isolate_stale_entry_publication_keeps_lifecycle() -> None:
     cursor = ScriptedCursor(True, one_results=[row], write_rowcount=1)
     repository, _database = make_repo(cursor)
 
-    isolated = await repository.isolate_stale_entry_publication(1, utc8(12))
+    isolated = await repository.isolate_stale_entry_publication(
+        1, utc8(12), 60.0
+    )
 
     assert isolated is True
+    update = next(
+        (sql, params)
+        for sql, params in cursor.executed
+        if "UPDATE lottery_deliveries" in sql
+    )
+    assert "COALESCE(claimed_at, updated_at, created_at) <= %s" in update[0]
+    assert update[1][-1] == datetime.datetime(2026, 4, 1, 3, 59)
     assert not any(
         "SET status = %s, state_version = state_version + 1" in sql
         for sql, _ in cursor.executed

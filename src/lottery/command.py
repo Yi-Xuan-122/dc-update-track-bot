@@ -127,6 +127,16 @@ def group_embeds_by_message(
     return groups
 
 
+async def send_query_embeds(
+    interaction: Any,
+    embeds: list[discord.Embed],
+) -> None:
+    """分段发送查询结果；每一段都显式保持私密。"""
+
+    for group in group_embeds_by_message(embeds):
+        await interaction.followup.send(embeds=group, ephemeral=True)
+
+
 def _build_query_base_embed(
     service: LotteryService,
     query: Any,
@@ -425,8 +435,7 @@ async def query_lottery(
     embeds = build_query_embeds(
         service, query, interaction.user.id, is_admin
     )
-    for group in group_embeds_by_message(embeds):
-        await interaction.followup.send(embeds=group)
+    await send_query_embeds(interaction, embeds)
 
 
 @lottery_group.command(name="列表", description="分页查看抽奖列表")

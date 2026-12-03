@@ -729,10 +729,11 @@ class LotteryService:
     async def draw_once(self, lottery_id: int) -> DrawReport | None:
         """执行一次有界开奖尝试。
 
-        draw_timeout 是单次开奖尝试的采集预算，覆盖取得执行权后的数据
-        读取、随机请求与提交前检查。最终提交不中途取消，由数据库自身的
-        连接与语句超时约束；提交异常时先查询已持久化事实，避免把已提交
-        结果误判为失败后重新开奖。
+        draw_timeout 是单次开奖尝试的总预算，覆盖取得执行权后的数据读取、
+        真随机等待与提交前检查，并为本地伪随机回退和提交预留固定时间。
+        最终提交不中途取消；Database.transaction 只负责连接获取、提交与
+        回滚，不提供任意 SQL 语句的执行时长上限。提交异常时先查询已持久化
+        事实，避免把已提交结果误判为失败后重新开奖。
         """
 
         settings = self.settings
@@ -747,9 +748,13 @@ class LotteryService:
         if not claimed:
             return None
         event: LotteryEvent | None = None
-        deadline = asyncio.get_running_loop().time() + float(
-            getattr(settings, "draw_timeout", 120.0)
-        )
+        loop = asyncio.get_running_loop()
+        timeout = float(getattr(settings, "draw_timeout", 120.0))
+        deadline = loop.time() + timeout
+        # 为本地伪随机回退、交付正文生成与提交准备预留时间。
+        reserve = min(5.0, max(0.05, timeout * 0.2))
+        reserve = min(reserve, timeout * 0.5)
+        random_deadline = deadline - reserve
         try:
             event = await self._await_draw_step(
                 self._require_event(lottery_id), deadline, "event"
@@ -796,7 +801,7 @@ class LotteryService:
                 inputs.event.allow_repeat,
             )
             indices, fallback = await self._draw_indices(
-                sizes, inputs.event.random_mode, deadline
+                sizes, inputs.event.random_mode, random_deadline
             )
             winners = select_winners(
                 candidates,

@@ -153,7 +153,7 @@ async def test_run_once_isolates_stale_entry_publications() -> None:
             return [7]
 
         async def isolate_stale_entry_publication(
-            self, lottery_id: int, _now: Any
+            self, lottery_id: int, _now: Any, _stale_seconds: float
         ) -> bool:
             self.isolated.append(lottery_id)
             return True

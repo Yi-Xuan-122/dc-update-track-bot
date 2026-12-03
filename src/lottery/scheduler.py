@@ -192,7 +192,7 @@ class LotteryScheduler:
         for lottery_id in stale_entries:
             try:
                 worked |= await repository.isolate_stale_entry_publication(
-                    lottery_id, now
+                    lottery_id, now, STALE_PUBLISH_SECONDS
                 )
                 log.warning(
                     "抽奖入口发布长时间未确认，已隔离遗留记录 lottery=%s",

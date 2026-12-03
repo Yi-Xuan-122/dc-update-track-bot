@@ -1540,6 +1540,18 @@ class LotteryRepository:
             if row is None:
                 return aggregate
             previous = str(row.get("delivery_status") or "")
+            error_code = row.get("error_code")
+            error_stage = row.get("error_stage")
+            # 空交付集合通常表示没有可执行任务；但如果此前已明确记录交付
+            # 失败或缺失计划证据，则不能把失败原因聚合成 NOT_APPLICABLE。
+            if counts.total == 0:
+                if previous in {
+                    DeliveryStatus.FAILED.value,
+                    DeliveryStatus.UNKNOWN.value,
+                }:
+                    aggregate = DeliveryStatus(previous)
+                elif str(error_code or "") == "delivery_plan_missing":
+                    aggregate = DeliveryStatus.FAILED
             if previous != aggregate.value:
                 await cursor.execute(
                     "UPDATE lottery_events SET delivery_status = %s "
@@ -1559,6 +1571,8 @@ class LotteryRepository:
                     LotteryLifecycle.FINISHED,
                     "finished",
                     f"自动交付结束 status={aggregate.value}",
+                    error_code=error_code,
+                    error_stage=error_stage,
                 )
                 await cursor.execute(
                     "UPDATE lottery_events SET finished_at = %s "
@@ -1717,10 +1731,17 @@ class LotteryRepository:
         return [int(row[0]) for row in rows]
 
     async def isolate_stale_entry_publication(
-        self, lottery_id: int, now: datetime.datetime
+        self,
+        lottery_id: int,
+        now: datetime.datetime,
+        stale_seconds: float = 60.0,
     ) -> bool:
         """隔离 ACTIVE 等状态下遗留的入口发布，不改变抽奖生命周期。"""
 
+        now_value = persist_time(now)
+        if now_value is None:
+            return False
+        threshold = now_value - datetime.timedelta(seconds=stale_seconds)
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._event_row(cursor, lottery_id, lock=True)
             if row is None:
@@ -1736,6 +1757,7 @@ class LotteryRepository:
                     next_retry_at = NULL
                 WHERE lottery_id = %s AND delivery_type = %s
                   AND status IN (%s, %s, %s)
+                  AND COALESCE(claimed_at, updated_at, created_at) <= %s
                 """,
                 (
                     DeliveryTaskState.UNKNOWN.value,
@@ -1744,6 +1766,7 @@ class LotteryRepository:
                     DeliveryTaskState.PENDING.value,
                     DeliveryTaskState.SENDING.value,
                     DeliveryTaskState.RETRY_WAIT.value,
+                    threshold,
                 ),
             )
             if int(cursor.rowcount or 0) == 0:
