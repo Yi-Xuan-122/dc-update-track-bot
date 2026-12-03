@@ -18,6 +18,17 @@ _L3_EXACT = frozenset(
         "bot.token",
         "bot.target_guild_ids",
         "lottery.enabled",
+        "lottery.preview_limit",
+        "lottery.preview_ttl",
+        "lottery.draw_attempts",
+        "lottery.draw_concurrency",
+        "lottery.delivery_attempts",
+        "lottery.delivery_concurrency",
+        "lottery.delivery_send_timeout",
+        "lottery.retry_initial",
+        "lottery.retry_max",
+        "lottery.query_batch",
+        "lottery.idle_interval",
         # 以下参数在服务构造时固定（Worker 数量、Semaphore、缓存容量、
         # deque(maxlen)、Schema 限制等），仅发布快照不会真正生效。
         "scheduler.history_workers",

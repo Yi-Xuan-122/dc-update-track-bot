@@ -1,390 +1,522 @@
+"""Lottery 数据库结构定义与版本化迁移。
+
+DDL 使用可重复执行的检查，不删除或覆盖既有业务记录。MySQL DDL 隐式
+提交，因此每个步骤独立可检查；失败时抛出明确异常并保留已完成步骤。
+"""
+
 from __future__ import annotations
-import json
-import logging
-from typing import Any, Dict, List, Optional
+
 import datetime
+import logging
+from dataclasses import dataclass
+from typing import Any, Sequence
+
 import aiomysql
+
+from src.config import UTC_PLUS_8
+from src.lottery.models import (
+    LegacyDisposition,
+    LotteryLifecycle,
+    classify_legacy_event,
+)
 
 log = logging.getLogger(__name__)
 
-async def setup_lottery_tables(pool: aiomysql.pool.Pool) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute("""
-                CREATE TABLE IF NOT EXISTS lottery_events (
-                    lottery_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
-                    guild_id BIGINT UNSIGNED NOT NULL,
-                    channel_id BIGINT UNSIGNED NOT NULL,
-                    creator_id BIGINT UNSIGNED NOT NULL,
-                    title VARCHAR(200) DEFAULT NULL,
-                    status VARCHAR(32) NOT NULL,
-                    participation_mode VARCHAR(32) NOT NULL,
-                    required_role_ids JSON NOT NULL,
-                    min_join_days INT NOT NULL,
-                    winners_count INT NOT NULL,
-                    allow_repeat BOOLEAN NOT NULL DEFAULT FALSE,
-                    random_mode VARCHAR(16) NOT NULL DEFAULT 'true',
-                    prize_hosting_enabled BOOLEAN NOT NULL DEFAULT FALSE,
-                    draw_type VARCHAR(32) NOT NULL,
-                    draw_duration_minutes INT DEFAULT NULL,
-                    draw_time DATETIME NOT NULL,
-                    preview_expires_at DATETIME NOT NULL,
-                    question_payload JSON DEFAULT NULL,
-                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-                );
-            """)
-            await cursor.execute("""
-                CREATE TABLE IF NOT EXISTS lottery_prizes (
-                    prize_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-                    lottery_id BIGINT UNSIGNED NOT NULL,
-                    prize_text VARCHAR(200) NOT NULL,
-                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (lottery_id) REFERENCES lottery_events(lottery_id) ON DELETE CASCADE
-                );
-            """)
-            await cursor.execute("""
-                CREATE TABLE IF NOT EXISTS lottery_entries (
-                    entry_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-                    lottery_id BIGINT UNSIGNED NOT NULL,
-                    user_id BIGINT UNSIGNED NOT NULL,
-                    answered_correct BOOLEAN NOT NULL DEFAULT TRUE,
-                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE KEY unique_entry (lottery_id, user_id),
-                    FOREIGN KEY (lottery_id) REFERENCES lottery_events(lottery_id) ON DELETE CASCADE
-                );
-            """)
-            await cursor.execute("""
-                CREATE TABLE IF NOT EXISTS lottery_winners (
-                    winner_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-                    lottery_id BIGINT UNSIGNED NOT NULL,
-                    user_id BIGINT UNSIGNED NOT NULL,
-                    prize_id BIGINT UNSIGNED NOT NULL,
-                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (lottery_id) REFERENCES lottery_events(lottery_id) ON DELETE CASCADE,
-                    FOREIGN KEY (prize_id) REFERENCES lottery_prizes(prize_id) ON DELETE CASCADE
-                );
-            """)
-            await cursor.execute("""
-                CREATE TABLE IF NOT EXISTS lottery_preview_queue (
-                    creator_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
-                    lottery_id BIGINT UNSIGNED NOT NULL,
-                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-                );
-            """)
-            await cursor.execute("""
-                SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE()
-                  AND TABLE_NAME = 'lottery_events'
-                  AND COLUMN_NAME = 'random_mode'
-            """)
-            if (await cursor.fetchone())[0] == 0:
-                await cursor.execute("ALTER TABLE lottery_events ADD COLUMN random_mode VARCHAR(16) NOT NULL DEFAULT 'true';")
-            await cursor.execute("""
-                SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE()
-                  AND TABLE_NAME = 'lottery_events'
-                  AND COLUMN_NAME = 'prize_hosting_enabled'
-            """)
-            if (await cursor.fetchone())[0] == 0:
-                await cursor.execute("ALTER TABLE lottery_events ADD COLUMN prize_hosting_enabled BOOLEAN NOT NULL DEFAULT FALSE;")
-            await cursor.execute("""
-                SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE()
-                  AND TABLE_NAME = 'lottery_events'
-                  AND COLUMN_NAME = 'draw_duration_minutes'
-            """)
-            if (await cursor.fetchone())[0] == 0:
-                await cursor.execute("ALTER TABLE lottery_events ADD COLUMN draw_duration_minutes INT DEFAULT NULL;")
-        await conn.commit()
+LOTTERY_MIGRATION_KEY = "lottery_schema_v2"
+LOTTERY_LEGACY_MIGRATION_KEY = "lottery_legacy_status_v1"
 
 
-async def insert_lottery(pool: aiomysql.pool.Pool, payload: Dict[str, Any]) -> None:
+class LotterySchemaError(RuntimeError):
+    """旧数据无法安全升级，必须人工审计后才能继续。"""
+
+
+@dataclass(frozen=True)
+class ColumnSpec:
+    name: str
+    definition: str
+
+
+EVENT_COLUMNS: tuple[ColumnSpec, ...] = (
+    ColumnSpec("draw_outcome", "VARCHAR(32) NOT NULL DEFAULT 'pending'"),
+    ColumnSpec("delivery_status", "VARCHAR(32) NOT NULL DEFAULT 'not_applicable'"),
+    ColumnSpec("published_at", "DATETIME DEFAULT NULL"),
+    ColumnSpec("draw_started_at", "DATETIME DEFAULT NULL"),
+    ColumnSpec("draw_committed_at", "DATETIME DEFAULT NULL"),
+    ColumnSpec("finished_at", "DATETIME DEFAULT NULL"),
+    ColumnSpec("retry_count", "INT NOT NULL DEFAULT 0"),
+    ColumnSpec("next_retry_at", "DATETIME DEFAULT NULL"),
+    ColumnSpec("error_code", "VARCHAR(64) DEFAULT NULL"),
+    ColumnSpec("error_stage", "VARCHAR(32) DEFAULT NULL"),
+    ColumnSpec("error_message", "VARCHAR(500) DEFAULT NULL"),
+    ColumnSpec("actual_random_mode", "VARCHAR(16) DEFAULT NULL"),
+    ColumnSpec("state_version", "BIGINT NOT NULL DEFAULT 0"),
+    ColumnSpec("data_origin", "VARCHAR(16) NOT NULL DEFAULT 'native'"),
+    ColumnSpec("claim_token", "VARCHAR(64) DEFAULT NULL"),
+    ColumnSpec("claim_version", "BIGINT NOT NULL DEFAULT 0"),
+    ColumnSpec("config_version", "INT NOT NULL DEFAULT 1"),
+)
+
+EVENT_INDEXES: tuple[tuple[str, str], ...] = (
+    ("idx_lottery_status_time", "(status, draw_time)"),
+    ("idx_lottery_retry", "(status, next_retry_at)"),
+    ("idx_lottery_creator", "(creator_id, status)"),
+    ("idx_lottery_guild", "(guild_id, status)"),
+)
+
+
+async def setup_lottery_tables(pool: aiomysql.Pool) -> None:
     async with pool.acquire() as conn:
         async with conn.cursor() as cursor:
+            await _create_base_tables(cursor)
+            applied = await _migration_applied(cursor, LOTTERY_MIGRATION_KEY)
+            await _ensure_event_columns(cursor)
+            if not applied:
+                await _mark_legacy_events(cursor)
+                await _migrate_legacy_events(cursor)
+            await _ensure_event_indexes(cursor)
+            await _ensure_prize_uniqueness(cursor)
+            await _ensure_winner_uniqueness(cursor)
+            await _create_history_table(cursor)
+            await _create_deliveries_table(cursor)
+            await _ensure_delivery_columns(cursor)
             await cursor.execute(
-                """
-                INSERT INTO lottery_events (
-                    lottery_id, guild_id, channel_id, creator_id, title, status,
-                    participation_mode, required_role_ids, min_join_days, winners_count,
-                    allow_repeat, random_mode, prize_hosting_enabled, draw_type, draw_duration_minutes, draw_time, preview_expires_at, question_payload
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                """,
-                (
-                    payload["lottery_id"], payload["guild_id"], payload["channel_id"],
-                    payload["creator_id"], payload.get("title"), payload["status"],
-                    payload["participation_mode"], json.dumps(payload["required_role_ids"]),
-                    payload["min_join_days"], payload["winners_count"], payload["allow_repeat"],
-                    payload["random_mode"], payload.get("prize_hosting_enabled", False), payload["draw_type"], payload.get("draw_duration_minutes"), payload["draw_time"], payload["preview_expires_at"],
-                    json.dumps(payload.get("question_payload")) if payload.get("question_payload") else None,
-                ),
+                "INSERT IGNORE INTO schema_migrations (migration_key) VALUES (%s)",
+                (LOTTERY_MIGRATION_KEY,),
             )
         await conn.commit()
 
 
-async def update_lottery_status(pool: aiomysql.pool.Pool, lottery_id: int, status: str) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "UPDATE lottery_events SET status = %s WHERE lottery_id = %s",
-                (status, lottery_id),
-            )
-        await conn.commit()
+async def _create_base_tables(cursor: Any) -> None:
+    await cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            migration_key VARCHAR(100) NOT NULL PRIMARY KEY,
+            applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    await cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lottery_events (
+            lottery_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+            guild_id BIGINT UNSIGNED NOT NULL,
+            channel_id BIGINT UNSIGNED NOT NULL,
+            creator_id BIGINT UNSIGNED NOT NULL,
+            title VARCHAR(200) DEFAULT NULL,
+            status VARCHAR(32) NOT NULL,
+            participation_mode VARCHAR(32) NOT NULL,
+            required_role_ids JSON NOT NULL,
+            min_join_days INT NOT NULL,
+            winners_count INT NOT NULL,
+            allow_repeat BOOLEAN NOT NULL DEFAULT FALSE,
+            random_mode VARCHAR(16) NOT NULL DEFAULT 'true',
+            prize_hosting_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            draw_type VARCHAR(32) NOT NULL,
+            draw_duration_minutes INT DEFAULT NULL,
+            draw_time DATETIME NOT NULL,
+            preview_expires_at DATETIME NOT NULL,
+            question_payload JSON DEFAULT NULL,
+            draw_outcome VARCHAR(32) NOT NULL DEFAULT 'pending',
+            delivery_status VARCHAR(32) NOT NULL DEFAULT 'not_applicable',
+            published_at DATETIME DEFAULT NULL,
+            draw_started_at DATETIME DEFAULT NULL,
+            draw_committed_at DATETIME DEFAULT NULL,
+            finished_at DATETIME DEFAULT NULL,
+            retry_count INT NOT NULL DEFAULT 0,
+            next_retry_at DATETIME DEFAULT NULL,
+            error_code VARCHAR(64) DEFAULT NULL,
+            error_stage VARCHAR(32) DEFAULT NULL,
+            error_message VARCHAR(500) DEFAULT NULL,
+            actual_random_mode VARCHAR(16) DEFAULT NULL,
+            state_version BIGINT NOT NULL DEFAULT 0,
+            data_origin VARCHAR(16) NOT NULL DEFAULT 'native',
+            claim_token VARCHAR(64) DEFAULT NULL,
+            claim_version BIGINT NOT NULL DEFAULT 0,
+            config_version INT NOT NULL DEFAULT 1,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP
+        );
+        """
+    )
+    await cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lottery_prizes (
+            prize_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            lottery_id BIGINT UNSIGNED NOT NULL,
+            prize_text VARCHAR(200) NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE KEY unique_lottery_prize (lottery_id, prize_id),
+            FOREIGN KEY (lottery_id)
+                REFERENCES lottery_events(lottery_id) ON DELETE CASCADE
+        );
+        """
+    )
+    await cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lottery_entries (
+            entry_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            lottery_id BIGINT UNSIGNED NOT NULL,
+            user_id BIGINT UNSIGNED NOT NULL,
+            answered_correct BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE KEY unique_entry (lottery_id, user_id),
+            FOREIGN KEY (lottery_id)
+                REFERENCES lottery_events(lottery_id) ON DELETE CASCADE
+        );
+        """
+    )
+    await cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lottery_winners (
+            winner_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            lottery_id BIGINT UNSIGNED NOT NULL,
+            user_id BIGINT UNSIGNED NOT NULL,
+            prize_id BIGINT UNSIGNED NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE KEY unique_prize_assignment (lottery_id, prize_id),
+            KEY idx_winner_user (lottery_id, user_id),
+            FOREIGN KEY (lottery_id)
+                REFERENCES lottery_events(lottery_id) ON DELETE CASCADE,
+            FOREIGN KEY (prize_id)
+                REFERENCES lottery_prizes(prize_id) ON DELETE CASCADE
+        );
+        """
+    )
+    await cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lottery_preview_queue (
+            creator_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+            lottery_id BIGINT UNSIGNED NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+
+async def _migration_applied(cursor: Any, migration_key: str) -> bool:
+    await cursor.execute(
+        "SELECT 1 FROM schema_migrations WHERE migration_key = %s",
+        (migration_key,),
+    )
+    return await cursor.fetchone() is not None
 
 
-async def update_lottery_draw_time(pool: aiomysql.pool.Pool, lottery_id: int, draw_time: datetime.datetime) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "UPDATE lottery_events SET draw_time = %s WHERE lottery_id = %s",
-                (draw_time, lottery_id),
-            )
-        await conn.commit()
+async def _mark_legacy_events(cursor: Any) -> None:
+    """首次升级时把既有记录标记为旧数据，用于区分时间存储时区。"""
 
-
-async def update_lottery_config(
-    pool: aiomysql.pool.Pool,
-    lottery_id: int,
-    title: Optional[str],
-    required_role_ids: List[int],
-    min_join_days: int,
-    winners_count: int,
-    allow_repeat: bool,
-    random_mode: str,
-    draw_type: str,
-    draw_duration_minutes: Optional[int],
-    draw_time: datetime.datetime,
-) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                """
-                UPDATE lottery_events
-                SET title = %s,
-                    required_role_ids = %s,
-                    min_join_days = %s,
-                    winners_count = %s,
-                    allow_repeat = %s,
-                    random_mode = %s,
-                    draw_type = %s,
-                    draw_duration_minutes = %s,
-                    draw_time = %s
-                WHERE lottery_id = %s
-                """,
-                (
-                    title,
-                    json.dumps(required_role_ids),
-                    min_join_days,
-                    winners_count,
-                    allow_repeat,
-                    random_mode,
-                    draw_type,
-                    draw_duration_minutes,
-                    draw_time,
-                    lottery_id,
-                ),
-            )
-        await conn.commit()
-
-
-async def delete_preview_queue(pool: aiomysql.pool.Pool, creator_id: int) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "DELETE FROM lottery_preview_queue WHERE creator_id = %s",
-                (creator_id,),
-            )
-        await conn.commit()
-
-
-async def insert_preview_queue(pool: aiomysql.pool.Pool, creator_id: int, lottery_id: int) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "INSERT INTO lottery_preview_queue (creator_id, lottery_id) VALUES (%s, %s)",
-                (creator_id, lottery_id),
-            )
-        await conn.commit()
-
-
-async def get_preview_queue_count(pool: aiomysql.pool.Pool) -> int:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute("SELECT COUNT(*) FROM lottery_preview_queue")
-            result = await cursor.fetchone()
-            return int(result[0]) if result else 0
-
-
-async def insert_prize(pool: aiomysql.pool.Pool, lottery_id: int, prize_text: str) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "INSERT INTO lottery_prizes (lottery_id, prize_text) VALUES (%s, %s)",
-                (lottery_id, prize_text),
-            )
-        await conn.commit()
-
-
-async def delete_prize(pool: aiomysql.pool.Pool, prize_id: int, lottery_id: int) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "DELETE FROM lottery_prizes WHERE prize_id = %s AND lottery_id = %s",
-                (prize_id, lottery_id),
-            )
-        await conn.commit()
-
-
-async def delete_prizes_by_ids(pool: aiomysql.pool.Pool, lottery_id: int, prize_ids: List[int]) -> None:
-    if not prize_ids:
+    await cursor.execute("SELECT COUNT(*) FROM lottery_events")
+    row = await cursor.fetchone()
+    if not row or int(row[0]) == 0:
         return
-    placeholders = ",".join(["%s"] * len(prize_ids))
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
+    await cursor.execute(
+        "UPDATE lottery_events SET data_origin = 'legacy' "
+        "WHERE data_origin = 'native'"
+    )
+    log.warning(
+        "既有 lottery_events 已标记为 legacy，时间转换需在迁移审计阶段核实",
+        extra={"event": "lottery_legacy_events_marked", "category": "runtime"},
+    )
+
+
+
+
+async def _migrate_legacy_events(cursor: Any) -> None:
+    """按旧状态映射规则处理既有记录；不确定的历史事实隔离而非推断成功。"""
+
+    if await _migration_applied(cursor, LOTTERY_LEGACY_MIGRATION_KEY):
+        return
+    now = datetime.datetime.now(UTC_PLUS_8)
+    migrated = 0
+    while True:
+        await cursor.execute(
+            """
+            SELECT lottery_id, creator_id, status, draw_time, preview_expires_at,
+                   (SELECT COUNT(*) FROM lottery_winners w
+                    WHERE w.lottery_id = e.lottery_id) AS winner_count
+            FROM lottery_events e
+            WHERE data_origin = 'legacy' AND state_version = 0
+            ORDER BY lottery_id LIMIT 500
+            """
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            break
+        for row in rows:
+            lottery_id = int(row[0])
+            creator_id = int(row[1])
+            status = str(row[2])
+            draw_time = _legacy_time(row[3])
+            preview_expires = _legacy_time(row[4])
+            has_winners = int(row[5] or 0) > 0
+            if draw_time is None or preview_expires is None:
+                disposition = LegacyDisposition.ISOLATE
+            else:
+                disposition = classify_legacy_event(
+                    status,
+                    has_winners,
+                    draw_time <= now,
+                    preview_expires <= now,
+                )
+            if disposition is LegacyDisposition.CANCEL:
+                await cursor.execute(
+                    "UPDATE lottery_events SET status = %s, "
+                    "state_version = state_version + 1 WHERE lottery_id = %s",
+                    (LotteryLifecycle.CANCELLED.value, lottery_id),
+                )
+                await cursor.execute(
+                    "DELETE FROM lottery_preview_queue "
+                    "WHERE creator_id = %s AND lottery_id = %s",
+                    (creator_id, lottery_id),
+                )
+                target = LotteryLifecycle.CANCELLED.value
+                event_type = "legacy_preview_expired"
+            elif disposition is LegacyDisposition.ISOLATE:
+                await cursor.execute(
+                    """
+                    UPDATE lottery_events
+                    SET status = %s, draw_outcome = 'unknown',
+                        delivery_status = 'unknown',
+                        error_code = 'legacy_isolated',
+                        error_stage = 'migration',
+                        error_message = '旧状态需人工核实',
+                        state_version = state_version + 1
+                    WHERE lottery_id = %s
+                                   """,
+                    (LotteryLifecycle.ERROR.value, lottery_id),
+                )
+                target = LotteryLifecycle.ERROR.value
+                event_type = "legacy_isolated"
+            else:
+                target = status
+                event_type = "legacy_kept"
+                if status == LotteryLifecycle.FINISHED.value:
+                    await cursor.execute(
+                        """
+                        UPDATE lottery_events
+                        SET draw_outcome = 'unknown',
+                            delivery_status = 'unknown',
+                            state_version = state_version + 1
+                        WHERE lottery_id = %s
+                        """,
+                        (lottery_id,),
+                    )
+                else:
+                    await cursor.execute(
+                        "UPDATE lottery_events "
+                        "SET state_version = state_version + 1 "
+                        "WHERE lottery_id = %s",
+                        (lottery_id,),
+                    )
             await cursor.execute(
-                f"DELETE FROM lottery_prizes WHERE lottery_id = %s AND prize_id IN ({placeholders})",
-                (lottery_id, *prize_ids),
+                """
+                INSERT INTO lottery_state_history (
+                    lottery_id, event_type, previous_state, current_state,
+                    reason, actor_type
+                ) VALUES (%s, %s, %s, %s, %s, 'system')
+                """,
+                (
+                    lottery_id,
+                    event_type,
+                    status,
+                    target,
+                    "旧库数据迁移分类",
+                ),
             )
-        await conn.commit()
+            migrated += 1
+        if len(rows) < 500:
+            break
+    await cursor.execute(
+        "INSERT IGNORE INTO schema_migrations (migration_key) VALUES (%s)",
+        (LOTTERY_LEGACY_MIGRATION_KEY,),
+    )
+    if migrated:
+        log.warning(
+            "旧抽奖记录已按迁移规则处理 count=%s",
+            migrated,
+            extra={
+                "event": "lottery_legacy_status_migrated",
+                "category": "runtime",
+            },
+        )
 
 
-async def list_prizes(pool: aiomysql.pool.Pool, lottery_id: int) -> List[Dict[str, Any]]:
-    async with pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(
-                "SELECT prize_id, prize_text FROM lottery_prizes WHERE lottery_id = %s ORDER BY prize_id",
-                (lottery_id,),
-            )
-            return await cursor.fetchall()
+def _legacy_time(value: Any) -> datetime.datetime | None:
+    if not isinstance(value, datetime.datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC_PLUS_8)
+    return value.astimezone(UTC_PLUS_8)
 
 
-async def count_prizes(pool: aiomysql.pool.Pool, lottery_id: int) -> int:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "SELECT COUNT(*) FROM lottery_prizes WHERE lottery_id = %s",
-                (lottery_id,),
-            )
-            result = await cursor.fetchone()
-            return int(result[0]) if result else 0
+async def _column_exists(cursor: Any, table: str, column: str) -> bool:
+    await cursor.execute(
+        """
+        SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s
+        """,
+        (table, column),
+    )
+    row = await cursor.fetchone()
+    return bool(row and int(row[0]) > 0)
 
 
-async def insert_entry(pool: aiomysql.pool.Pool, lottery_id: int, user_id: int, answered_correct: bool) -> None:
+async def _index_exists(cursor: Any, table: str, index_name: str) -> bool:
+    await cursor.execute(
+        """
+        SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND INDEX_NAME = %s
+        """,
+        (table, index_name),
+    )
+    row = await cursor.fetchone()
+    return bool(row and int(row[0]) > 0)
+
+
+async def _ensure_event_columns(cursor: Any) -> None:
+    for spec in EVENT_COLUMNS:
+        if await _column_exists(cursor, "lottery_events", spec.name):
+            continue
+        await cursor.execute(
+            f"ALTER TABLE lottery_events ADD COLUMN {spec.name} {spec.definition}"
+        )
+        log.info(
+            "lottery_events 已补充列 name=%s",
+            spec.name,
+            extra={"event": "lottery_column_added", "category": "runtime"},
+        )
+
+
+async def _ensure_event_indexes(cursor: Any) -> None:
+    for index_name, columns in EVENT_INDEXES:
+        if await _index_exists(cursor, "lottery_events", index_name):
+            continue
+        await cursor.execute(
+            f"ALTER TABLE lottery_events ADD INDEX {index_name} {columns}"
+        )
+
+
+async def _ensure_prize_uniqueness(cursor: Any) -> None:
+    if not await _index_exists(cursor, "lottery_prizes", "unique_lottery_prize"):
+        await cursor.execute(
+            "ALTER TABLE lottery_prizes "
+            "ADD UNIQUE KEY unique_lottery_prize (lottery_id, prize_id)"
+        )
+
+
+async def _ensure_winner_uniqueness(cursor: Any) -> None:
+    await cursor.execute(
+        """
+        SELECT lottery_id, prize_id, COUNT(*) AS duplicate_count
+        FROM lottery_winners
+        GROUP BY lottery_id, prize_id
+        HAVING duplicate_count > 1
+        LIMIT 20
+        """
+    )
+    duplicates = await cursor.fetchall()
+    if duplicates:
+        conflicts = ", ".join(
+            f"lottery={row[0]} prize={row[1]} count={row[2]}" for row in duplicates
+        )
+        raise LotterySchemaError(
+            "lottery_winners 存在同一奖品重复分配，必须先人工审计: " + conflicts
+        )
+    if await _index_exists(cursor, "lottery_winners", "unique_prize_assignment"):
+        return
+    await cursor.execute(
+        "ALTER TABLE lottery_winners "
+        "ADD UNIQUE KEY unique_prize_assignment (lottery_id, prize_id)"
+    )
+
+
+async def _create_history_table(cursor: Any) -> None:
+    await cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lottery_state_history (
+            history_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            lottery_id BIGINT UNSIGNED NOT NULL,
+            event_type VARCHAR(48) NOT NULL,
+            previous_state VARCHAR(32) DEFAULT NULL,
+            current_state VARCHAR(32) DEFAULT NULL,
+            reason VARCHAR(200) DEFAULT NULL,
+            actor_type VARCHAR(16) NOT NULL DEFAULT 'system',
+            actor_id BIGINT UNSIGNED DEFAULT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            KEY idx_history_lottery (lottery_id, history_id),
+            FOREIGN KEY (lottery_id)
+                REFERENCES lottery_events(lottery_id) ON DELETE CASCADE
+        );
+        """
+    )
+
+
+async def _create_deliveries_table(cursor: Any) -> None:
+    await cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lottery_deliveries (
+            delivery_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            lottery_id BIGINT UNSIGNED NOT NULL,
+            delivery_type VARCHAR(32) NOT NULL,
+  dedupe_key VARCHAR(160) NOT NULL,
+            target_id BIGINT UNSIGNED NOT NULL,
+            part_index INT NOT NULL DEFAULT 0,
+            winner_id BIGINT UNSIGNED DEFAULT NULL,
+            prize_id BIGINT UNSIGNED DEFAULT NULL,
+            status VARCHAR(32) NOT NULL DEFAULT 'pending',
+            attempts INT NOT NULL DEFAULT 0,
+            next_retry_at DATETIME DEFAULT NULL,
+            error_code VARCHAR(64) DEFAULT NULL,
+            error_message VARCHAR(500) DEFAULT NULL,
+            sent_at DATETIME DEFAULT NULL,
+            claimed_at DATETIME DEFAULT NULL,
+            discord_message_id BIGINT UNSIGNED DEFAULT NULL,
+            claim_token VARCHAR(64) DEFAULT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY unique_delivery (dedupe_key),
+            KEY idx_delivery_scan (status, next_retry_at),
+            KEY idx_delivery_lottery (lottery_id, delivery_type),
+            FOREIGN KEY (lottery_id)
+                REFERENCES lottery_events(lottery_id) ON DELETE CASCADE
+        );
+        """
+    )
+
+
+
+async def _ensure_delivery_columns(cursor: Any) -> None:
+    if not await _column_exists(cursor, "lottery_deliveries", "claimed_at"):
+        await cursor.execute(
+            "ALTER TABLE lottery_deliveries "
+            "ADD COLUMN claimed_at DATETIME DEFAULT NULL"
+        )
+
+
+async def ensure_schema_migrations_table(pool: aiomysql.Pool) -> None:
+    """供不启用 Track 的测试或工具调用，不读取业务数据。"""
+
     async with pool.acquire() as conn:
         async with conn.cursor() as cursor:
             await cursor.execute(
                 """
-                INSERT INTO lottery_entries (lottery_id, user_id, answered_correct)
-                VALUES (%s, %s, %s)
-                ON DUPLICATE KEY UPDATE answered_correct = VALUES(answered_correct)
-                """,
-                (lottery_id, user_id, answered_correct),
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    migration_key VARCHAR(100) NOT NULL PRIMARY KEY,
+                    applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                """
             )
         await conn.commit()
 
 
-async def list_entries(pool: aiomysql.pool.Pool, lottery_id: int) -> List[Dict[str, Any]]:
-    async with pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(
-                "SELECT user_id, answered_correct FROM lottery_entries WHERE lottery_id = %s",
-                (lottery_id,),
-            )
-            return await cursor.fetchall()
+def migration_steps() -> Sequence[str]:
+    """返回迁移步骤标识，供运维核对；顺序固定。"""
 
-
-async def get_entry(pool: aiomysql.pool.Pool, lottery_id: int, user_id: int) -> Optional[Dict[str, Any]]:
-    async with pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(
-                "SELECT user_id, answered_correct FROM lottery_entries WHERE lottery_id = %s AND user_id = %s",
-                (lottery_id, user_id),
-            )
-            return await cursor.fetchone()
-
-
-async def count_entries(pool: aiomysql.pool.Pool, lottery_id: int) -> int:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "SELECT COUNT(*) FROM lottery_entries WHERE lottery_id = %s",
-                (lottery_id,),
-            )
-            result = await cursor.fetchone()
-            return int(result[0]) if result else 0
-
-
-async def insert_winner(pool: aiomysql.pool.Pool, lottery_id: int, user_id: int, prize_id: int) -> None:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "INSERT INTO lottery_winners (lottery_id, user_id, prize_id) VALUES (%s, %s, %s)",
-                (lottery_id, user_id, prize_id),
-            )
-        await conn.commit()
-
-
-async def get_lottery(pool: aiomysql.pool.Pool, lottery_id: int) -> Optional[Dict[str, Any]]:
-    async with pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute("SELECT * FROM lottery_events WHERE lottery_id = %s", (lottery_id,))
-            return await cursor.fetchone()
-
-
-async def list_active_lotteries(pool: aiomysql.pool.Pool) -> List[Dict[str, Any]]:
-    async with pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(
-                "SELECT * FROM lottery_events WHERE status IN ('active','preview')"
-            )
-            return await cursor.fetchall()
-
-
-async def list_due_draws(pool: aiomysql.pool.Pool, now: datetime.datetime) -> List[Dict[str, Any]]:
-    async with pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(
-                "SELECT * FROM lottery_events WHERE status = 'active' AND draw_time <= %s",
-                (now,),
-            )
-            return await cursor.fetchall()
-
-
-async def list_expired_previews(pool: aiomysql.pool.Pool, now: datetime.datetime) -> List[Dict[str, Any]]:
-    async with pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(
-                "SELECT * FROM lottery_events WHERE status = 'preview' AND preview_expires_at <= %s",
-                (now,),
-            )
-            return await cursor.fetchall()
-
-
-async def get_next_draw_time(pool: aiomysql.pool.Pool) -> Optional[datetime.datetime]:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "SELECT MIN(draw_time) FROM lottery_events WHERE status = 'active'"
-            )
-            result = await cursor.fetchone()
-            return result[0] if result and result[0] else None
-
-
-async def get_next_preview_expire(pool: aiomysql.pool.Pool) -> Optional[datetime.datetime]:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                "SELECT MIN(preview_expires_at) FROM lottery_events WHERE status = 'preview'"
-            )
-            result = await cursor.fetchone()
-            return result[0] if result and result[0] else None
-
-
-async def get_preview_by_creator(pool: aiomysql.pool.Pool, creator_id: int) -> Optional[Dict[str, Any]]:
-    async with pool.acquire() as conn:
-        async with conn.cursor(aiomysql.DictCursor) as cursor:
-            await cursor.execute(
-                "SELECT * FROM lottery_preview_queue WHERE creator_id = %s",
-                (creator_id,),
-            )
-            return await cursor.fetchone()
+    return (
+        "create_lottery_base_tables",
+        "extend_lottery_events",
+        "ensure_lottery_indexes",
+        "enforce_prize_uniqueness",
+        "create_lottery_state_history",
+        "create_lottery_deliveries",
+    )

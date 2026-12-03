@@ -39,7 +39,10 @@ from src.tools.models import Authority, ToolContext, ToolPolicy
 from src.tools.runtime import ToolRuntime
 from src.lottery.db import setup_lottery_tables
 from src.lottery.command import setup_lottery_commands
+from src.lottery.repository import LotteryRepository
 from src.lottery.scheduler import LotteryScheduler
+from src.lottery.service import LotteryService
+from src.lottery.ui import LotteryJoinButton, LotteryPreviewButton
 from src.track.db import check_and_create_user, setup_database
 from src.track.track_command import SubscriptionView, setup_commands
 from src.track.track_ui import TrackNewThreadView
@@ -75,6 +78,10 @@ class MyBot(commands.Bot):
             max_image_bytes=config.media.max_image_bytes,
         )
         self.db_pool = None
+        self.lottery_repository = LotteryRepository(self.database)
+        self.lottery_service = LotteryService(
+            self.lottery_repository, lambda: get_config().lottery
+        )
         self.thread_creation_queue: asyncio.Queue[discord.Thread] = asyncio.Queue(
             maxsize=config.track.new_thread_queue_size
         )
@@ -563,6 +570,7 @@ class MyBot(commands.Bot):
             await setup_database(self.database.require_pool())
             if config.lottery.enabled:
                 await setup_lottery_tables(self.database.require_pool())
+                self.add_dynamic_items(LotteryJoinButton, LotteryPreviewButton)
 
             await self.history.start()
 
@@ -613,7 +621,9 @@ class MyBot(commands.Bot):
             self.health.set_state("thread_notifier", ModuleState.RUNNING)
 
             if config.lottery.enabled:
-                self.lottery_scheduler = LotteryScheduler(self)
+                self.lottery_scheduler = LotteryScheduler(
+                    self, self.lottery_service
+                )
                 self.lottery_scheduler.start()
                 self.health.set_state("lottery_scheduler", ModuleState.STARTING)
                 self.health.set_state("lottery_scheduler", ModuleState.RUNNING)

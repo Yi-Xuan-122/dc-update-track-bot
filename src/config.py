@@ -121,6 +121,17 @@ class SummarySettings:
 class LotterySettings:
     enabled: bool = False
     default_role_id: int | None = None
+    preview_limit: int = 10
+    preview_ttl: float = 3600.0
+    draw_attempts: int = 5
+    draw_concurrency: int = 2
+    delivery_attempts: int = 5
+    delivery_concurrency: int = 8
+    delivery_send_timeout: float = 60.0
+    retry_initial: float = 5.0
+    retry_max: float = 300.0
+    query_batch: int = 100
+    idle_interval: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -301,6 +312,17 @@ _L3_KEYS = frozenset(
         "TARGET_GUILD_ID",
         "TARGET_GUILD_IDS",
         "LOTTERY_SETUP",
+        "LOTTERY_PREVIEW_LIMIT",
+        "LOTTERY_PREVIEW_TTL",
+        "LOTTERY_DRAW_ATTEMPTS",
+        "LOTTERY_DRAW_CONCURRENCY",
+        "LOTTERY_DELIVERY_ATTEMPTS",
+        "LOTTERY_DELIVERY_CONCURRENCY",
+        "LOTTERY_DELIVERY_SEND_TIMEOUT",
+        "LOTTERY_RETRY_INITIAL",
+        "LOTTERY_RETRY_MAX",
+        "LOTTERY_QUERY_BATCH",
+        "LOTTERY_IDLE_INTERVAL",
     }
 )
 
@@ -328,6 +350,11 @@ _KNOWN_KEYS = frozenset(
         "CHAT_CUSTOM_1_FILE", "CHAT_CUSTOM_2_FILE",
         "ENABLE_CUSTOM_TOOLS", "SEARXNG_URL", "IMG_VIEW", "UTC_ZONE",
         "LOTTERY_SETUP", "LOTTERY_DEFAULT_ROLE_ID",
+        "LOTTERY_PREVIEW_LIMIT", "LOTTERY_PREVIEW_TTL",
+        "LOTTERY_DRAW_ATTEMPTS", "LOTTERY_DRAW_CONCURRENCY",
+        "LOTTERY_DELIVERY_ATTEMPTS", "LOTTERY_DELIVERY_CONCURRENCY",
+        "LOTTERY_DELIVERY_SEND_TIMEOUT", "LOTTERY_RETRY_INITIAL",
+        "LOTTERY_RETRY_MAX", "LOTTERY_QUERY_BATCH", "LOTTERY_IDLE_INTERVAL",
         "MCP_ENABLED", "MCP_CONFIG_FILE", "MCP_MAX_SERVERS",
         "MCP_MAX_TOOLS_PER_SERVER", "MCP_SERVER_CONCURRENCY",
         "MCP_RESPONSE_MAX_BYTES", "MCP_BACKOFF_INITIAL", "MCP_BACKOFF_MAX",
@@ -676,10 +703,90 @@ def _build_summary(raw: Mapping[str, str]) -> SummarySettings:
 
 
 def _build_lottery(raw: Mapping[str, str]) -> LotterySettings:
+    preview_limit = _parse_int(
+        _get(raw, "LOTTERY_PREVIEW_LIMIT"), "LOTTERY_PREVIEW_LIMIT", 10, 1, 100
+    )
+    preview_ttl = _parse_float(
+        _get(raw, "LOTTERY_PREVIEW_TTL"),
+        "LOTTERY_PREVIEW_TTL",
+        3600.0,
+        60.0,
+        86400.0,
+    )
+    draw_attempts = _parse_int(
+        _get(raw, "LOTTERY_DRAW_ATTEMPTS"), "LOTTERY_DRAW_ATTEMPTS", 5, 1, 20
+    )
+    draw_concurrency = _parse_int(
+        _get(raw, "LOTTERY_DRAW_CONCURRENCY"),
+        "LOTTERY_DRAW_CONCURRENCY",
+        2,
+        1,
+        16,
+    )
+    delivery_attempts = _parse_int(
+        _get(raw, "LOTTERY_DELIVERY_ATTEMPTS"),
+        "LOTTERY_DELIVERY_ATTEMPTS",
+        5,
+        1,
+        20,
+    )
+    delivery_concurrency = _parse_int(
+        _get(raw, "LOTTERY_DELIVERY_CONCURRENCY"),
+        "LOTTERY_DELIVERY_CONCURRENCY",
+        8,
+        1,
+        64,
+    )
+    delivery_send_timeout = _parse_float(
+        _get(raw, "LOTTERY_DELIVERY_SEND_TIMEOUT"),
+        "LOTTERY_DELIVERY_SEND_TIMEOUT",
+        60.0,
+        1.0,
+        600.0,
+    )
+    retry_initial = _parse_float(
+        _get(raw, "LOTTERY_RETRY_INITIAL"),
+        "LOTTERY_RETRY_INITIAL",
+        5.0,
+        0.1,
+        300.0,
+    )
+    retry_max = _parse_float(
+        _get(raw, "LOTTERY_RETRY_MAX"),
+        "LOTTERY_RETRY_MAX",
+        300.0,
+        1.0,
+        3600.0,
+    )
+    if retry_max < retry_initial:
+        raise ConfigError("LOTTERY_RETRY_MAX 不能小于 LOTTERY_RETRY_INITIAL")
     return LotterySettings(
         enabled=_parse_bool(_get(raw, "LOTTERY_SETUP"), "LOTTERY_SETUP"),
         default_role_id=_parse_optional_int(
             _get(raw, "LOTTERY_DEFAULT_ROLE_ID"), "LOTTERY_DEFAULT_ROLE_ID"
+        ),
+        preview_limit=preview_limit,
+        preview_ttl=preview_ttl,
+        draw_attempts=draw_attempts,
+        draw_concurrency=draw_concurrency,
+        delivery_attempts=delivery_attempts,
+        delivery_concurrency=delivery_concurrency,
+        delivery_send_timeout=delivery_send_timeout,
+        retry_initial=retry_initial,
+        retry_max=retry_max,
+        query_batch=_parse_int(
+            _get(raw, "LOTTERY_QUERY_BATCH"),
+            "LOTTERY_QUERY_BATCH",
+            100,
+            1,
+            500,
+        ),
+        idle_interval=_parse_float(
+            _get(raw, "LOTTERY_IDLE_INTERVAL"),
+            "LOTTERY_IDLE_INTERVAL",
+            300.0,
+            1.0,
+            3600.0,
         ),
     )
 

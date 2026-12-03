@@ -1,38 +1,51 @@
+"""Lottery 专用调度器。
+
+独立于 History/Track 调度。所有待处理对象来自数据库，进程重启后按
+持久化阶段恢复；工作量按批次有界，不把外部网络等待放进数据库事务。
+"""
+
 from __future__ import annotations
+
 import asyncio
 import datetime
 import logging
-from typing import Any, Dict, List, Optional
-import discord
+from typing import Any, Callable
+
 from src.config import UTC_PLUS_8
-from src.lottery import db as lottery_db
-from src.lottery.models import LotteryStatus
-from src.lottery.service import draw_winners, has_sufficient_prize_count
+from src.lottery.service import LotteryService
 
 log = logging.getLogger(__name__)
 
+STALE_PUBLISH_SECONDS = 60.0
+STALE_SENDING_SECONDS = 120.0
 
-def normalize_scheduler_time(value: Optional[datetime.datetime]) -> Optional[datetime.datetime]:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC_PLUS_8)
-    return value.astimezone(UTC_PLUS_8)
 
 class LotteryScheduler:
-    def __init__(self, bot: Any):
+    def __init__(
+        self,
+        bot: Any,
+        service: LotteryService,
+        *,
+        clock: Callable[[], datetime.datetime] | None = None,
+    ) -> None:
         self.bot = bot
-        self.task: asyncio.Task | None = None
+        self.service = service
+        self.task: asyncio.Task[None] | None = None
         self._wake_event = asyncio.Event()
+        self._stopping = False
+        self._clock = clock or (lambda: datetime.datetime.now(UTC_PLUS_8))
+        self._batch_failed = False
 
-    def start(self):
-        if not self.task or self.task.done():
-            self.task = self.bot.loop.create_task(self._run())
+    def start(self) -> None:
+        if self.task is None or self.task.done():
+            self._stopping = False
+            self.task = asyncio.create_task(self._run())
 
-    def wake_up(self):
+    def wake_up(self) -> None:
         self._wake_event.set()
 
     async def stop(self) -> None:
+        self._stopping = True
         task = self.task
         self.task = None
         if task is None or task.done():
@@ -43,171 +56,197 @@ class LotteryScheduler:
         except asyncio.CancelledError:
             return
 
-    async def _resolve_channel(self, channel_id: int):
-        channel = self.bot.get_channel(channel_id)
-        if channel:
-            return channel
-        try:
-            return await self.bot.fetch_channel(channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
-            log.warning("无法获取抽奖频道 %s: %s", channel_id, exc)
-            return None
+    def now(self) -> datetime.datetime:
+        value = self._clock()
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC_PLUS_8)
+        return value.astimezone(UTC_PLUS_8)
 
-    async def _run(self):
+    async def _run(self) -> None:
         await self.bot.wait_until_ready()
-        while not self.bot.is_closed():
-            wait_seconds = 300.0
+        try:
+            recovered = await self.service.repository.recover_stale_sending(
+                self.now(), STALE_SENDING_SECONDS
+            )
+            if recovered:
+                log.warning(
+                    "Lottery 重启时发现中断的交付发送 count=%s",
+                    recovered,
+                    extra={"event": "lottery_delivery_recovered_unknown"},
+                )
+        except Exception:
+            log.exception(
+                "Lottery 交付恢复检查失败",
+                extra={"event": "lottery_recovery_failed"},
+            )
+        while not self.bot.is_closed() and not self._stopping:
+            wait_seconds = float(self.service.settings.idle_interval)
             try:
-                await self._process_due_draws()
-                await self._process_expired_previews()
-                wait_seconds = await self._compute_next_wait()
-                log.debug("LotteryScheduler 下一次唤醒等待 %.2f 秒。", wait_seconds)
+                worked = await self.run_once()
+                wait_seconds = await self._next_wait(worked)
+                if not self._batch_failed:
+                    self._record_success()
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                log.exception("LotteryScheduler 主循环发生异常。")
+                log.exception(
+                    "LotteryScheduler 主循环异常",
+                    extra={"event": "lottery_scheduler_failed"},
+                )
+                self._record_failure("scheduler_failed")
                 wait_seconds = 5.0
             try:
                 self._wake_event.clear()
-                await asyncio.wait_for(self._wake_event.wait(), timeout=wait_seconds)
-            except asyncio.TimeoutError:
+                await asyncio.wait_for(
+                    self._wake_event.wait(), timeout=max(0.5, wait_seconds)
+                )
+            except TimeoutError:
                 continue
+            except asyncio.CancelledError:
+                raise
 
-    async def _compute_next_wait(self) -> float:
-        now = datetime.datetime.now(UTC_PLUS_8)
-        next_draw = normalize_scheduler_time(await lottery_db.get_next_draw_time(self.bot.db_pool))
-        next_preview = normalize_scheduler_time(await lottery_db.get_next_preview_expire(self.bot.db_pool))
-        candidates = [t for t in [next_draw, next_preview] if t]
-        if not candidates:
-            return 300.0
-        next_time = min(candidates)
-        delta = (next_time - now).total_seconds()
-        if delta < 1:
+    async def _next_wait(self, worked: bool) -> float:
+        idle = float(self.service.settings.idle_interval)
+        if worked:
             return 1.0
-        return min(delta, 3600.0)
+        try:
+            next_at = await self.service.repository.next_wake_at()
+        except Exception:
+            log.exception(
+                "计算下次 Lottery 唤醒时间失败",
+                extra={"event": "lottery_next_wake_failed"},
+            )
+            return min(idle, 30.0)
+        if next_at is None:
+            return idle
+        if next_at.tzinfo is None:
+            next_at = next_at.replace(tzinfo=datetime.timezone.utc)
+        delta = (
+            next_at - datetime.datetime.now(datetime.timezone.utc)
+        ).total_seconds()
+        return max(1.0, min(delta, idle))
 
-    async def _process_expired_previews(self):
-        now = datetime.datetime.now(UTC_PLUS_8)
-        expired = await lottery_db.list_expired_previews(self.bot.db_pool, now)
-        for lottery in expired:
-            try:
-                await lottery_db.update_lottery_status(self.bot.db_pool, lottery["lottery_id"], LotteryStatus.CANCELLED.value)
-                await lottery_db.delete_preview_queue(self.bot.db_pool, lottery["creator_id"])
-            except Exception as exc:
-                log.error("Failed to expire preview %s: %s", lottery["lottery_id"], exc)
+    async def run_once(self) -> bool:
+        self._batch_failed = False
+        repository = self.service.repository
+        settings = self.service.settings
+        batch = int(settings.query_batch)
+        now = self.now()
+        worked = False
 
-    async def _process_due_draws(self):
-        now = datetime.datetime.now(UTC_PLUS_8)
-        due = await lottery_db.list_due_draws(self.bot.db_pool, now)
-        if due:
-            log.info("检测到 %s 个到期开奖。", len(due))
-        for lottery in due:
-            lottery_id = lottery["lottery_id"]
+        expired = await repository.list_expired_preview_ids(now, batch)
+        for lottery_id, _creator_id in expired:
             try:
-                await lottery_db.update_lottery_status(self.bot.db_pool, lottery_id, LotteryStatus.DRAWING.value)
-                await self._draw_and_notify(lottery)
-                await lottery_db.update_lottery_status(self.bot.db_pool, lottery_id, LotteryStatus.FINISHED.value)
+                worked |= await repository.expire_preview(lottery_id, now)
             except Exception:
-                log.exception("抽奖 %s 开奖失败。", lottery_id)
-                try:
-                    await lottery_db.update_lottery_status(self.bot.db_pool, lottery_id, LotteryStatus.ACTIVE.value)
-                except Exception:
-                    log.exception("抽奖 %s 状态回滚失败。", lottery_id)
+                log.exception(
+                    "关闭过期抽奖预览失败 lottery=%s",
+                    lottery_id,
+                    extra={"event": "lottery_preview_expire_failed"},
+                )
+                self._record_failure("preview_expire_failed")
 
-    async def _draw_and_notify(self, lottery: Dict):
-        lottery_id = int(lottery["lottery_id"])
-        channel = await self._resolve_channel(int(lottery["channel_id"]))
-        if not channel:
-            raise RuntimeError(f"无法获取开奖频道: {lottery['channel_id']}")
-        log.info("开始处理抽奖 %s 的开奖。", lottery_id)
-        prizes = await lottery_db.list_prizes(self.bot.db_pool, lottery["lottery_id"])
-        if not prizes:
-            await channel.send("⚠️ 抽奖已到期，但未配置奖品。")
-            return
-        if not has_sufficient_prize_count(len(prizes), int(lottery["winners_count"])):
-            await channel.send("⚠️ 抽奖配置无效：奖品数量必须大于或等于中奖人数。")
-            return
-        winners, used_pseudo_fallback = await draw_winners(
-            self.bot.db_pool,
-            lottery["lottery_id"],
-            bool(lottery["allow_repeat"]),
-            int(lottery["winners_count"]),
-            lottery.get("random_mode", "true"),
+        stale = await repository.list_stale_publishing_ids(
+            now, STALE_PUBLISH_SECONDS, batch
         )
-        if not winners:
-            await channel.send("⚠️ 抽奖到期，但没有符合条件的参与者。")
-            await self._notify_creator_draw_summary(lottery, [], prizes)
-            return
-        await self._notify_winners(channel, lottery, winners, prizes, used_pseudo_fallback)
-
-    async def _notify_winners(self, channel: Any, lottery: Dict, winners: List[int], prizes: List[Dict], used_pseudo_fallback: bool):
-        prize_list = prizes[:]
-        result_lines: List[str] = []
-        creator_summary_items: List[Dict[str, Any]] = []
-        creator_mention = f"<@{lottery['creator_id']}>"
-        prize_hosting_enabled = bool(lottery.get("prize_hosting_enabled"))
-        for idx, user_id in enumerate(winners):
-            prize = prize_list[idx]
-            await lottery_db.insert_winner(self.bot.db_pool, lottery["lottery_id"], user_id, prize["prize_id"])
-            public_prize_text = prize["prize_text"]
-            dm_prize_text = prize["prize_text"]
-            if prize_hosting_enabled:
-                public_prize_text = "托管奖品（已通过私信发放）"
-            else:
-                dm_prize_text = f"{prize['prize_text']}\n兑奖请私聊发起者：{creator_mention}"
-            creator_summary_items.append({"user_id": user_id, "prize_text": prize["prize_text"]})
+        for lottery_id in stale:
             try:
-                user = await self.bot.fetch_user(user_id)
-                await user.send(f"🎉 你在抽奖『{lottery.get('title') or '抽奖活动'}』中获奖！\n奖品：{dm_prize_text}")
+                worked |= await repository.isolate_stale_publish(lottery_id, now)
+                log.error(
+                    "抽奖发布状态长时间未确认，已隔离 lottery=%s",
+                    lottery_id,
+                    extra={"event": "lottery_publish_isolated"},
+                )
             except Exception:
-                if prize_hosting_enabled:
-                    public_prize_text = f"托管奖品（私信发送失败，请联系发起者 {creator_mention}）"
-            result_lines.append(f"<@{user_id}> -> {public_prize_text}")
-        unsent_prizes = prize_list[len(creator_summary_items):]
-        embed = discord.Embed(
-            title=f"抽奖结果 - {lottery.get('title') or '抽奖活动'}",
-            description="\n".join(result_lines),
-            color=discord.Color.gold(),
-        )
-        if used_pseudo_fallback:
-            embed.add_field(name="随机说明", value="本次真随机请求连续失败 5 次，已自动切换为伪随机完成开奖。", inline=False)
-        if prize_hosting_enabled:
-            embed.set_footer(text="托管奖品内容不会在频道中公开显示。")
-        await channel.send(embed=embed)
-        await self._notify_creator_draw_summary(lottery, creator_summary_items, unsent_prizes, used_pseudo_fallback)
+                log.exception(
+                    "隔离未确认发布失败 lottery=%s",
+                    lottery_id,
+                    extra={"event": "lottery_publish_isolate_failed"},
+                )
+                self._record_failure("publish_isolate_failed")
 
-    async def _notify_creator_draw_summary(
-        self,
-        lottery: Dict,
-        creator_summary_items: List[Dict[str, Any]],
-        unsent_prizes: List[Dict],
-        used_pseudo_fallback: bool = False,
-    ) -> None:
-        creator_id = int(lottery.get("creator_id", 0))
-        if not creator_id:
-            return
+        due_ids = await repository.list_due_draw_ids(now, batch)
+        retry_ids = await repository.list_retry_draw_ids(now, batch)
+        draw_ids = list(dict.fromkeys([*due_ids, *retry_ids]))
+        if draw_ids:
+            semaphore = asyncio.Semaphore(int(settings.draw_concurrency))
+
+            async def _draw(lottery_id: int) -> bool:
+                async with semaphore:
+                    try:
+                        report = await self.service.draw_once(lottery_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        log.exception(
+                            "抽奖开奖失败 lottery=%s",
+                            lottery_id,
+                            extra={"event": "lottery_draw_failed"},
+                        )
+                        self._record_failure("draw_failed")
+                        return False
+                    return report is not None
+
+            results = await asyncio.gather(*(_draw(item) for item in draw_ids))
+            worked |= any(results)
+
+        unfinished = await repository.list_unfinished_delivery_ids(batch)
+        for lottery_id in unfinished:
+            try:
+                worked |= await self.service.start_delivery(lottery_id)
+            except Exception:
+                log.exception(
+                    "启动持久化交付失败 lottery=%s",
+                    lottery_id,
+                    extra={"event": "lottery_delivery_start_failed"},
+                )
+                self._record_failure("delivery_start_failed")
 
         try:
-            creator = self.bot.get_user(creator_id) or await self.bot.fetch_user(creator_id)
-        except Exception as exc:
-            log.warning("无法获取抽奖发起者 %s 的用户信息: %s", creator_id, exc)
+            delivered = await self.service.deliver_batch(self.bot, batch)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception(
+                "批次交付失败",
+                extra={"event": "lottery_delivery_batch_failed"},
+            )
+            self._record_failure("delivery_batch_failed")
+            delivered = 0
+        worked |= delivered > 0
+
+        for lottery_id in unfinished:
+            try:
+                await repository.refresh_delivery_status(lottery_id, self.now())
+            except Exception:
+                log.exception(
+                    "刷新交付状态失败 lottery=%s",
+                    lottery_id,
+                    extra={"event": "lottery_delivery_refresh_failed"},
+                )
+        return worked
+
+    def _record_success(self) -> None:
+        health = getattr(self.bot, "health", None)
+        if health is None:
             return
-
-        lines: List[str] = [f"你的抽奖『{lottery.get('title') or '抽奖活动'}』已结束。"]
-
-        if creator_summary_items:
-            for item in creator_summary_items:
-                lines.append(f"你的抽奖中，{item['prize_text']}中奖者：<@{item['user_id']}>。")
-        else:
-            lines.append("你的抽奖中，本次没有中奖者。")
-
-        if unsent_prizes:
-            unsent_text = "、".join(str(prize.get("prize_text", "")).strip() for prize in unsent_prizes if str(prize.get("prize_text", "")).strip())
-            if unsent_text:
-                lines.append(f"部分奖品因参与人数不够未能送出：{unsent_text}")
-
-        if used_pseudo_fallback:
-            lines.append("本次开奖中，真随机请求连续失败 5 次，系统已自动切换为伪随机完成开奖。")
-
         try:
-            await creator.send("\n".join(lines))
-        except Exception as exc:
-            log.warning("无法向抽奖发起者 %s 发送开奖结果摘要: %s", creator_id, exc)
+            health.record_success("lottery_scheduler")
+        except Exception:
+            log.debug(
+                "记录 Lottery 健康成功失败",
+                extra={"event": "lottery_health_record_failed"},
+            )
+
+    def _record_failure(self, code: str) -> None:
+        self._batch_failed = True
+        health = getattr(self.bot, "health", None)
+        if health is None:
+            return
+        try:
+            health.record_failure("lottery_scheduler", code)
+        except Exception:
+            log.debug(
+                "记录 Lottery 健康失败失败",
+                extra={"event": "lottery_health_record_failed"},
+            )

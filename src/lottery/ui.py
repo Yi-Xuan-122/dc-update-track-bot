@@ -1,34 +1,53 @@
+"""Lottery Discord 组件。
+
+顶层参与与预览按钮使用 DynamicItem，把 lottery_id 编码进 custom_id，
+进程重启后仍可响应旧消息；模态与临时选择器只在当前交互内有效。
+"""
+
 from __future__ import annotations
+
 import datetime
 import logging
-import json
+import re
 from collections import Counter
-from typing import Any, List, Optional
+from typing import Any, Sequence
+
 import discord
 from discord import ui
+
 from src.lottery.models import (
-    validate_prize_text,
+    DrawTimeType,
     LotteryConfig,
     LotteryConfigError,
-    parse_draw_time,
-    parse_role_ids,
-    validate_lottery_config,
-    DrawTimeType,
+    LotteryEvent,
+    LotteryLifecycle,
     ParticipationMode,
     RandomMode,
     format_lottery_draw_time,
+    parse_draw_time,
+    parse_role_ids,
+    validate_lottery_config,
 )
-from src.lottery import db as lottery_db
-from src.lottery.service import shuffle_options, check_member_eligibility, has_sufficient_prize_count
+from src.lottery.service import LotteryService, shuffle_options
 
 log = logging.getLogger(__name__)
 
 PRIZE_HOSTING_DISCLAIMER = (
-    "若您的奖品为：steam兑换码、discord nitro链接等等性质的奖品，因为抽奖流程原因，将会被存储在该bot的数据库中，"
-    "在发放时将自动私聊中奖者奖品内容。开发者承诺：不以任何形式干涉数据库中的奖品内容，仅提供托管服务，"
+    "若您的奖品为：steam兑换码、discord nitro链接等等性质的奖品，因为抽奖流程原因，"
+    "将会被存储在该bot的数据库中，在发放时将自动私聊中奖者奖品内容。"
+    "开发者承诺：不以任何形式干涉数据库中的奖品内容，仅提供托管服务，"
     "有任何奖品上的问题，请询问抽奖发起者。"
-    "有关bot如何使用，请看:https://discord.com/channels/1134557553011998840/1441705166708412578/1441705166708412578"
+    "有关bot如何使用，请看:"
+    "https://discord.com/channels/1134557553011998840/1441705166708412578/"
+    "1441705166708412578"
 )
+
+
+def get_service(bot: Any) -> LotteryService:
+    service = getattr(bot, "lottery_service", None)
+    if not isinstance(service, LotteryService):
+        raise LotteryConfigError("抽奖服务尚未就绪。")
+    return service
 
 
 def build_prize_hosting_text(prize_hosting_enabled: bool, creator_id: int) -> str:
@@ -37,7 +56,9 @@ def build_prize_hosting_text(prize_hosting_enabled: bool, creator_id: int) -> st
     return f"未启用。开奖私聊将自动拼接：兑奖请私聊发起者：<@{creator_id}>"
 
 
-def append_prize_hosting_fields(embed: discord.Embed, prize_hosting_enabled: bool, creator_id: int) -> discord.Embed:
+def append_prize_hosting_fields(
+    embed: discord.Embed, prize_hosting_enabled: bool, creator_id: int
+) -> discord.Embed:
     embed.add_field(
         name="奖品托管",
         value=build_prize_hosting_text(prize_hosting_enabled, creator_id),
@@ -47,103 +68,410 @@ def append_prize_hosting_fields(embed: discord.Embed, prize_hosting_enabled: boo
     return embed
 
 
-def build_draw_time_input_default(lottery: dict) -> str:
-    if lottery.get("draw_type") == DrawTimeType.DURATION.value:
-        draw_duration_minutes = lottery.get("draw_duration_minutes")
-        if draw_duration_minutes is not None:
-            return str(draw_duration_minutes)
-    draw_time = lottery.get("draw_time")
-    return draw_time.strftime("%m-%d-%H:%M") if isinstance(draw_time, datetime.datetime) else ""
+def build_role_text(required_role_ids: Sequence[int]) -> str:
+    if not required_role_ids:
+        return "无"
+    return " ".join(f"<@&{role_id}>" for role_id in required_role_ids)
 
 
-async def resolve_interaction_member(interaction: discord.Interaction) -> Optional[discord.Member]:
+def build_join_requirement_text(min_join_days: int) -> str:
+    if min_join_days <= 0:
+        return "无"
+    return f"加入服务器满 {min_join_days} 天"
+
+
+def build_draw_time_input_default(event: LotteryEvent) -> str:
+    if event.draw_type is DrawTimeType.DURATION:
+        if event.draw_duration_minutes is not None:
+            return str(event.draw_duration_minutes)
+    return event.draw_time_utc8.strftime("%m-%d-%H:%M")
+
+
+def build_preview_embed(
+    event: LotteryEvent, creator_id: int
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=event.title or "抽奖预览",
+        description=(
+            "抽奖预览有效期至 "
+            f"{event.preview_expires_utc8.strftime('%Y-%m-%d %H:%M UTC+8')}，"
+            "请确认配置。"
+        ),
+        color=discord.Color.blue(),
+    )
+    embed.add_field(
+        name="参与方式", value=event.participation_mode.value, inline=True
+    )
+    embed.add_field(
+        name="加入门槛",
+        value=build_join_requirement_text(event.min_join_days),
+        inline=True,
+    )
+    embed.add_field(
+        name="身份组限制",
+        value=build_role_text(event.required_role_ids),
+        inline=False,
+    )
+    embed.add_field(
+        name="随机模式",
+        value="真随机" if event.random_mode is RandomMode.TRUE else "伪随机",
+        inline=True,
+    )
+    embed.add_field(name="抽奖ID", value=str(event.lottery_id), inline=False)
+    embed.add_field(name="中奖人数", value=str(event.winners_count), inline=True)
+    embed.add_field(
+        name="重复中奖", value="允许" if event.allow_repeat else "不允许", inline=True
+    )
+    if event.draw_type is DrawTimeType.DURATION:
+        draw_time_text = (
+            f"以第一次执行 /lottery 开始 的时间为准，"
+            f"{event.draw_duration_minutes} 分钟后开奖"
+        )
+    else:
+        draw_time_text = format_lottery_draw_time(event.draw_time)
+    embed.add_field(name="开奖时间", value=draw_time_text, inline=False)
+    append_prize_hosting_fields(
+        embed, event.prize_hosting_enabled, creator_id
+    )
+    payload = event.question_payload or {}
+    if event.participation_mode is ParticipationMode.QUIZ:
+        embed.add_field(
+            name="答题门槛", value=str(payload.get("question", "")), inline=False
+        )
+        answer_text = str(payload.get("answer", ""))
+        if answer_text:
+            embed.add_field(name="正确答案", value=answer_text, inline=False)
+    return embed
+
+
+def build_entry_embed(
+    event: LotteryEvent, draw_time: datetime.datetime | None = None
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=event.title or "抽奖活动",
+        description="点击参与按钮参与抽奖。",
+        color=discord.Color.green(),
+    )
+    embed.add_field(
+        name="开奖时间",
+        value=format_lottery_draw_time(draw_time or event.draw_time),
+        inline=False,
+    )
+    embed.add_field(
+        name="加入门槛",
+        value=build_join_requirement_text(event.min_join_days),
+        inline=True,
+    )
+    embed.add_field(
+        name="身份组限制",
+        value=build_role_text(event.required_role_ids),
+        inline=False,
+    )
+    embed.add_field(name="中奖人数", value=str(event.winners_count), inline=True)
+    embed.add_field(
+        name="重复中奖", value="允许" if event.allow_repeat else "不允许", inline=True
+    )
+    payload = event.question_payload or {}
+    if event.participation_mode is ParticipationMode.QUIZ:
+        embed.add_field(
+            name="答题门槛", value=str(payload.get("question", "")), inline=False
+        )
+    return embed
+
+
+def build_entry_view(event: LotteryEvent) -> ui.View:
+    view = ui.View(timeout=None)
+    view.add_item(LotteryJoinButton(event.lottery_id))
+    return view
+
+
+async def resolve_interaction_member(
+    interaction: discord.Interaction,
+) -> discord.Member | None:
     if isinstance(interaction.user, discord.Member):
         return interaction.user
-
     guild = interaction.guild
     if not guild:
         return None
-
     member = guild.get_member(interaction.user.id)
     if member:
         return member
-
     try:
         return await guild.fetch_member(interaction.user.id)
     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
         return None
 
 
-class PrizeModal(ui.Modal):
-    def __init__(self, lottery_id: int, title: str = "新增奖品"):
-        super().__init__(title=title, timeout=300)
-        self.lottery_id = lottery_id
-        self.prize_input = ui.TextInput(
-            label="奖品内容（<=200字符）",
-            style=discord.TextStyle.paragraph,
-            max_length=200,
-            required=True,
+class LotteryJoinButton(
+    ui.DynamicItem[ui.Button], template=r"lottery:join:(?P<lottery_id>\d+)"
+):
+    def __init__(self, lottery_id: int) -> None:
+        super().__init__(
+            ui.Button(
+                label="参与抽奖",
+                style=discord.ButtonStyle.success,
+                custom_id=f"lottery:join:{lottery_id}",
+            )
         )
-        self.add_item(self.prize_input)
+        self.lottery_id = lottery_id
 
-    async def on_submit(self, interaction: discord.Interaction):
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: ui.Button,
+        match: re.Match[str],
+        /,
+    ) -> LotteryJoinButton:
+        del interaction, item
+        return cls(int(match["lottery_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
         try:
-            bot: Any = interaction.client
-            raw_text = self.prize_input.value
-            lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-            if not lines:
-                raise LotteryConfigError("奖品内容不能为空。")
-            existing_count = await lottery_db.count_prizes(bot.db_pool, self.lottery_id)
-            total_added = 0
-            for line in lines:
-                if ":::" in line:
-                    name_part, count_part = line.split(":::", 1)
-                    name = validate_prize_text(name_part.strip())
-                    if not count_part.strip().isdigit():
-                        raise LotteryConfigError("奖品数量必须是正整数。")
-                    count = int(count_part.strip())
-                    if count <= 0:
-                        raise LotteryConfigError("奖品数量必须大于 0。")
-                    if count > 100:
-                        raise LotteryConfigError("单条奖品数量不能超过 100。")
-                    for _ in range(count):
-                        if existing_count + total_added + 1 > 100:
-                            raise LotteryConfigError("单次抽奖奖品总数不能超过 100。")
-                        await lottery_db.insert_prize(bot.db_pool, self.lottery_id, name)
-                        total_added += 1
-                else:
-                    prize_text = validate_prize_text(line)
-                    if existing_count + total_added + 1 > 100:
-                        raise LotteryConfigError("单次抽奖奖品总数不能超过 100。")
-                    await lottery_db.insert_prize(bot.db_pool, self.lottery_id, prize_text)
-                    total_added += 1
-            await interaction.response.send_message(f"✅ 已添加 {total_added} 个奖品。", ephemeral=True)
-        except Exception as exc:
-            await interaction.response.send_message(f"❌ 添加失败: {exc}", ephemeral=True)
+            service = get_service(interaction.client)
+            event = await service.get_event(self.lottery_id)
+            if not interaction.channel_id:
+                raise LotteryConfigError("无法确认参与频道。")
+            if event.participation_mode is ParticipationMode.QUIZ:
+                payload = event.question_payload or {}
+                question = payload.get("question")
+                options = payload.get("options")
+                if not isinstance(question, str) or not isinstance(options, list):
+                    raise LotteryConfigError("题目配置缺失，请联系抽奖发起者。")
+                view = QuizAnswerView(
+                    self.lottery_id, question, [str(item) for item in options]
+                )
+                await interaction.followup.send(
+                    question,
+                    view=view,
+                    ephemeral=True,
+                )
+                return
+            result = await service.enter(
+                self.lottery_id,
+                interaction.user.id,
+                guild=interaction.guild,
+                member=await resolve_interaction_member(interaction),
+                channel_id=interaction.channel_id,
+            )
+            await interaction.followup.send(result.message, ephemeral=True)
+        except LotteryConfigError as exc:
+            await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+        except Exception:
+            log.exception(
+                "处理抽奖参与按钮失败 lottery=%s",
+                self.lottery_id,
+                extra={"event": "lottery_join_failed"},
+            )
+            await interaction.followup.send("❌ 参与失败，请稍后再试。", ephemeral=True)
 
 
-def build_prize_summary(prizes: List[dict]) -> str:
+def preview_button_spec(action: str) -> tuple[str, discord.ButtonStyle]:
+    mapping = {
+        "manage_prizes": ("管理奖品", discord.ButtonStyle.primary),
+        "activate": ("启动抽奖", discord.ButtonStyle.success),
+        "edit": ("修改配置", discord.ButtonStyle.secondary),
+        "cancel": ("关闭抽奖", discord.ButtonStyle.danger),
+    }
+    return mapping[action]
+
+
+class LotteryPreviewButton(
+    ui.DynamicItem[ui.Button],
+    template=(
+        r"lottery:preview:(?P<action>manage_prizes|activate|edit|cancel)"
+        r":(?P<lottery_id>\d+)"
+    ),
+):
+    def __init__(self, action: str, lottery_id: int) -> None:
+        label, style = preview_button_spec(action)
+        super().__init__(
+            ui.Button(
+                label=label,
+                style=style,
+                custom_id=f"lottery:preview:{action}:{lottery_id}",
+            )
+        )
+        self.action = action
+        self.lottery_id = lottery_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: ui.Button,
+        match: re.Match[str],
+        /,
+    ) -> LotteryPreviewButton:
+        del interaction, item
+        return cls(str(match["action"]), int(match["lottery_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if self.action == "edit":
+            try:
+                await self._handle_edit(interaction)
+            except LotteryConfigError as exc:
+                await interaction.response.send_message(
+                    f"❌ {exc}", ephemeral=True
+                )
+            except Exception:
+                log.exception(
+                    "处理抽奖预览按钮失败 action=%s",
+                    self.action,
+                    extra={"event": "lottery_preview_action_failed"},
+                )
+                await interaction.response.send_message(
+                    "❌ 操作失败，请稍后再试。", ephemeral=True
+                )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            if self.action == "manage_prizes":
+                await self._handle_manage_prizes(interaction)
+            elif self.action == "activate":
+                await self._handle_activate(interaction)
+            elif self.action == "cancel":
+                await self._handle_cancel(interaction)
+        except LotteryConfigError as exc:
+            await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+        except Exception:
+            log.exception(
+                "处理抽奖预览按钮失败 action=%s",
+                self.action,
+                extra={"event": "lottery_preview_action_failed"},
+            )
+            await interaction.followup.send("❌ 操作失败，请稍后再试。", ephemeral=True)
+
+    async def _handle_manage_prizes(self, interaction: discord.Interaction) -> None:
+        service = get_service(interaction.client)
+        event = await service.get_event(self.lottery_id)
+        if event.creator_id != interaction.user.id:
+            raise LotteryConfigError("只有创建者可以管理奖品。")
+        prizes = await service.repository.list_prizes(self.lottery_id)
+        embed = build_prize_manage_embed(
+            prizes, event.prize_hosting_enabled, event.creator_id
+        )
+        await interaction.followup.send(
+            embed=embed, view=PrizeManageView(self.lottery_id), ephemeral=True
+        )
+
+    async def _handle_activate(self, interaction: discord.Interaction) -> None:
+        service = get_service(interaction.client)
+        event = await service.get_event(self.lottery_id)
+        if event.creator_id != interaction.user.id:
+            raise LotteryConfigError("只有创建者可以启动抽奖。")
+        if event.lifecycle is not LotteryLifecycle.PREVIEW:
+            raise LotteryConfigError("当前抽奖无法启动。")
+        prizes = await service.repository.list_prizes(self.lottery_id)
+        if not prizes:
+            raise LotteryConfigError("请先添加至少一个奖品。")
+        if len(prizes) < event.winners_count:
+            raise LotteryConfigError("奖品数量必须大于或等于中奖人数。")
+        if event.draw_type is DrawTimeType.DURATION:
+            notice = (
+                "相对开奖时长将以第一次执行 /lottery 开始 "
+                f"lottery_id:{self.lottery_id} 的时间为准。"
+            )
+        else:
+            notice = (
+                f"请在 {format_lottery_draw_time(event.draw_time)} 前执行 "
+                f"/lottery 开始 lottery_id:{self.lottery_id}。"
+            )
+        await interaction.followup.send(
+            "✅ 配置检查通过。请执行 "
+            f"/lottery 开始 lottery_id:{self.lottery_id} 发布抽奖参与入口。{notice}",
+            ephemeral=True,
+        )
+
+    async def _handle_edit(self, interaction: discord.Interaction) -> None:
+        service = get_service(interaction.client)
+        event = await service.get_event(self.lottery_id)
+        if event.creator_id != interaction.user.id:
+            await interaction.response.send_message(
+                "❌ 只有创建者可以修改。", ephemeral=True
+            )
+            return
+        if event.lifecycle is not LotteryLifecycle.PREVIEW:
+            await interaction.response.send_message(
+                "⚠️ 只有预览状态可修改。", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(LotteryEditModal(event))
+
+    async def _handle_cancel(self, interaction: discord.Interaction) -> None:
+        service = get_service(interaction.client)
+        await service.cancel_preview(self.lottery_id, interaction.user.id)
+        await interaction.followup.send("✅ 抽奖已关闭。", ephemeral=True)
+
+
+class LotteryPreviewView(ui.View):
+    def __init__(self, lottery_id: int) -> None:
+        super().__init__(timeout=3600)
+        for action in ("manage_prizes", "activate", "edit", "cancel"):
+            self.add_item(LotteryPreviewButton(action, lottery_id))
+
+
+
+def build_prize_summary(prizes: Sequence[Any]) -> str:
     if not prizes:
         return "(暂无奖品)"
-    counter = Counter(p["prize_text"] for p in prizes)
-    lines = [f"{name} : {count}份" for name, count in sorted(counter.items(), key=lambda x: x[0])]
+    counter = Counter(str(prize.prize_text) for prize in prizes)
+    lines = [
+        f"{name} : {count}份"
+        for name, count in sorted(counter.items(), key=lambda item: item[0])
+    ]
     return "\n".join(lines)
 
 
-def build_prize_manage_embed(prizes: List[dict], prize_hosting_enabled: bool, creator_id: int) -> discord.Embed:
-    total = len(prizes)
+def build_prize_manage_embed(
+    prizes: Sequence[Any], prize_hosting_enabled: bool, creator_id: int
+) -> discord.Embed:
     embed = discord.Embed(title="奖品管理", color=discord.Color.blue())
-    embed.add_field(name="总数", value=str(total), inline=False)
+    embed.add_field(name="总数", value=str(len(prizes)), inline=False)
     embed.add_field(name="明细", value=build_prize_summary(prizes), inline=False)
     append_prize_hosting_fields(embed, prize_hosting_enabled, creator_id)
     return embed
 
 
+class PrizeModal(ui.Modal):
+    def __init__(self, lottery_id: int, title: str = "新增奖品") -> None:
+        super().__init__(title=title, timeout=300)
+        self.lottery_id = lottery_id
+        self.prize_input = ui.TextInput(
+            label="奖品内容（<=200字符）",
+            style=discord.TextStyle.paragraph,
+            max_length=2000,
+            required=True,
+        )
+        self.add_item(self.prize_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            service = get_service(interaction.client)
+            count = await service.add_prizes(
+                self.lottery_id, interaction.user.id, self.prize_input.value
+            )
+            await interaction.response.send_message(
+                f"✅ 已添加 {count} 个奖品。", ephemeral=True
+            )
+        except LotteryConfigError as exc:
+            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+        except Exception:
+            log.exception(
+                "添加奖品失败 lottery=%s",
+                self.lottery_id,
+                extra={"event": "lottery_prize_add_failed"},
+            )
+            await interaction.response.send_message(
+                "❌ 添加失败，请稍后再试。", ephemeral=True
+            )
+
+
 class PrizeBulkDeleteModal(ui.Modal):
-    def __init__(self, lottery_id: int, prizes: List[dict]):
+    def __init__(self, lottery_id: int) -> None:
         super().__init__(title="批量删除奖品", timeout=300)
         self.lottery_id = lottery_id
-        self.prizes = prizes
         self.prize_input = ui.TextInput(
             label="奖品名(可用 :::数量)，每行一个",
             style=discord.TextStyle.paragraph,
@@ -151,134 +479,37 @@ class PrizeBulkDeleteModal(ui.Modal):
         )
         self.add_item(self.prize_input)
 
-    async def on_submit(self, interaction: discord.Interaction):
-        bot: Any = interaction.client
+    async def on_submit(self, interaction: discord.Interaction) -> None:
         try:
-            lines = [line.strip() for line in self.prize_input.value.splitlines() if line.strip()]
-            if not lines:
-                raise LotteryConfigError("请输入要删除的奖品名称。")
-            prize_map = {}
-            for prize in self.prizes:
-                prize_map.setdefault(prize["prize_text"], []).append(prize["prize_id"])
-            delete_ids: List[int] = []
-            for line in lines:
-                if ":::" in line:
-                    name_part, count_part = line.split(":::", 1)
-                    name = validate_prize_text(name_part.strip())
-                    if not count_part.strip().isdigit():
-                        raise LotteryConfigError("删除数量必须为正整数。")
-                    count = int(count_part.strip())
-                    if count <= 0:
-                        raise LotteryConfigError("删除数量必须大于 0。")
-                    ids = prize_map.get(name, [])
-                    delete_ids.extend(ids[:count])
-                else:
-                    name = validate_prize_text(line)
-                    delete_ids.extend(prize_map.get(name, []))
-            delete_ids = list(dict.fromkeys(delete_ids))
-            if not delete_ids:
-                await interaction.response.send_message("⚠️ 未找到可删除的奖品。", ephemeral=True)
-                return
-            await lottery_db.delete_prizes_by_ids(bot.db_pool, self.lottery_id, delete_ids)
-            await interaction.response.send_message(f"✅ 已删除 {len(delete_ids)} 个奖品。", ephemeral=True)
+            service = get_service(interaction.client)
+            count = await service.delete_prizes(
+                self.lottery_id, interaction.user.id, self.prize_input.value
+            )
+            await interaction.response.send_message(
+                f"✅ 已删除 {count} 个奖品。", ephemeral=True
+            )
         except LotteryConfigError as exc:
             await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
-        except Exception as exc:
-            await interaction.response.send_message(f"❌ 删除失败: {exc}", ephemeral=True)
-
-
-class LotteryEditModal(ui.Modal):
-    def __init__(self, lottery_id: int, lottery: dict):
-        super().__init__(title="修改抽奖配置", timeout=300)
-        self.lottery_id = lottery_id
-        self.original_title = lottery.get("title") or None
-        self.roles_input = ui.TextInput(
-            label="身份组ID(逗号分隔)",
-            required=False,
-            default=",".join(str(r) for r in json.loads(lottery.get("required_role_ids", "[]"))),
-        )
-        self.join_days_input = ui.TextInput(
-            label="加入服务器至少多少天",
-            required=True,
-            default=str(lottery.get("min_join_days", 0)),
-        )
-        self.winners_input = ui.TextInput(
-            label="中奖人数",
-            required=True,
-            default=str(lottery.get("winners_count", 1)),
-        )
-        self.repeat_input = ui.TextInput(
-            label="是否允许重复中奖(是/否)",
-            required=True,
-            default="是" if lottery.get("allow_repeat") else "否",
-        )
-        self.draw_time_input = ui.TextInput(
-            label="开奖时间(分钟后或MM-DD-HH:MM)",
-            required=True,
-            default=build_draw_time_input_default(lottery),
-        )
-        self.add_item(self.roles_input)
-        self.add_item(self.join_days_input)
-        self.add_item(self.winners_input)
-        self.add_item(self.repeat_input)
-        self.add_item(self.draw_time_input)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        bot: Any = interaction.client
-        try:
-            min_join_days = int(self.join_days_input.value)
-            winners_count = int(self.winners_input.value)
-            allow_repeat = self.repeat_input.value.strip() in {"是", "yes", "YES", "y", "Y"}
-            role_ids = parse_role_ids(self.roles_input.value, None)
-            draw_after_minutes = None
-            draw_at = None
-            if self.draw_time_input.value.isdigit():
-                draw_after_minutes = int(self.draw_time_input.value)
-            else:
-                draw_at = self.draw_time_input.value.strip()
-            draw_type, draw_time, draw_duration_minutes = parse_draw_time(draw_after_minutes, draw_at)
-            config_data = LotteryConfig(
-                title=self.original_title,
-                participation_mode=ParticipationMode.OPEN,
-                required_role_ids=role_ids,
-                min_join_days=min_join_days,
-                winners_count=winners_count,
-                allow_repeat=allow_repeat,
-                random_mode=RandomMode.TRUE,
-                draw_type=draw_type,
-                draw_time=draw_time,
-                draw_duration_minutes=draw_duration_minutes,
-            )
-            validate_lottery_config(config_data)
-            await lottery_db.update_lottery_config(
-                bot.db_pool,
+        except Exception:
+            log.exception(
+                "批量删除奖品失败 lottery=%s",
                 self.lottery_id,
-                config_data.title,
-                config_data.required_role_ids,
-                config_data.min_join_days,
-                config_data.winners_count,
-                config_data.allow_repeat,
-                config_data.random_mode.value,
-                config_data.draw_type.value,
-                config_data.draw_duration_minutes,
-                config_data.draw_time,
+                extra={"event": "lottery_prize_delete_failed"},
             )
-            await interaction.response.send_message("✅ 抽奖配置已更新。", ephemeral=True)
-            if getattr(bot, "lottery_scheduler", None):
-                bot.lottery_scheduler.wake_up()
-        except LotteryConfigError as exc:
-            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
-        except Exception as exc:
-            await interaction.response.send_message(f"❌ 修改失败: {exc}", ephemeral=True)
+            await interaction.response.send_message(
+                "❌ 删除失败，请稍后再试。", ephemeral=True
+            )
 
 
 class PrizeDeleteSelect(ui.Select):
-    def __init__(self, lottery_id: int, prizes: List[dict], page: int, per_page: int):
+    def __init__(
+        self, lottery_id: int, prizes: Sequence[Any], page: int, per_page: int
+    ) -> None:
         start = page * per_page
         end = start + per_page
         options = [
-            discord.SelectOption(label=p["prize_text"][:100], value=str(p["prize_id"]))
-            for p in prizes[start:end]
+            discord.SelectOption(label=str(prize.prize_text)[:100], value=str(prize.prize_id))
+            for prize in prizes[start:end]
         ]
         super().__init__(
             placeholder="选择要删除的奖品",
@@ -288,84 +519,37 @@ class PrizeDeleteSelect(ui.Select):
         )
         self.lottery_id = lottery_id
 
-    async def callback(self, interaction: discord.Interaction):
-        prize_id = int(self.values[0])
-        bot: Any = interaction.client
-        await lottery_db.delete_prize(bot.db_pool, prize_id, self.lottery_id)
-        await interaction.response.send_message("✅ 奖品已删除。", ephemeral=True)
-        prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
-        if interaction.message and prizes:
-            view = PrizeDeleteView(self.lottery_id, prizes)
-            await interaction.message.edit(view=view)
-        elif interaction.message:
-            await interaction.message.edit(content="✅ 当前没有奖品可删除。", view=None)
-
-
-class PrizeManageView(ui.View):
-    def __init__(self, lottery_id: int):
-        super().__init__(timeout=300)
-        self.lottery_id = lottery_id
-
-    @ui.button(label="新增奖品", style=discord.ButtonStyle.success)
-    async def add_prize(self, interaction: discord.Interaction, button: ui.Button):
-        await interaction.response.send_modal(PrizeModal(self.lottery_id))
-
-    @ui.button(label="批量删除", style=discord.ButtonStyle.secondary)
-    async def bulk_delete_prize(self, interaction: discord.Interaction, button: ui.Button):
-        bot: Any = interaction.client
-        prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
-        if not prizes:
-            await interaction.response.send_message("⚠️ 当前没有奖品可删除。", ephemeral=True)
-            return
-        await interaction.response.send_modal(PrizeBulkDeleteModal(self.lottery_id, prizes))
-
-    @ui.button(label="删除奖品", style=discord.ButtonStyle.danger)
-    async def delete_prize(self, interaction: discord.Interaction, button: ui.Button):
-        bot: Any = interaction.client
-        prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
-        if not prizes:
-            await interaction.response.send_message("⚠️ 当前没有奖品可删除。", ephemeral=True)
-            return
-        view = PrizeDeleteView(self.lottery_id, prizes)
-        await interaction.response.send_message("选择要删除的奖品：", view=view, ephemeral=True)
-
-    @ui.button(label="刷新", style=discord.ButtonStyle.primary)
-    async def refresh_prizes(self, interaction: discord.Interaction, button: ui.Button):
-        bot: Any = interaction.client
-        lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
-        prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
-        prize_hosting_enabled = bool(lottery.get("prize_hosting_enabled")) if lottery else False
-        creator_id = int(lottery.get("creator_id", 0)) if lottery else 0
-        embed = build_prize_manage_embed(prizes, prize_hosting_enabled, creator_id)
-        if interaction.message:
-            await interaction.response.edit_message(embed=embed, view=self)
-        else:
-            await interaction.response.send_message(embed=embed, view=self, ephemeral=True)
-
-
-class PrizeDeleteView(ui.View):
-    def __init__(self, lottery_id: int, prizes: List[dict], page: int = 0):
-        super().__init__(timeout=120)
-        self.lottery_id = lottery_id
-        self.prizes = prizes
-        self.page = page
-        self.per_page = 25
-        self.max_page = max(0, (len(prizes) - 1) // self.per_page)
-        self._build()
-
-    def _build(self):
-        self.clear_items()
-        self.add_item(PrizeDeleteSelect(self.lottery_id, self.prizes, self.page, self.per_page))
-        self.add_item(PrizePageButton("上一页", -1, self.page <= 0))
-        self.add_item(PrizePageButton("下一页", 1, self.page >= self.max_page))
+    async def callback(self, interaction: discord.Interaction) -> None:
+        try:
+            prize_id = int(self.values[0])
+            service = get_service(interaction.client)
+            await service.delete_prize(
+                self.lottery_id, interaction.user.id, prize_id
+            )
+            await interaction.response.send_message(
+                "✅ 奖品已删除。", ephemeral=True
+            )
+        except Exception:
+            log.exception(
+                "删除单个奖品失败 lottery=%s",
+                self.lottery_id,
+                extra={"event": "lottery_prize_delete_one_failed"},
+            )
+            await interaction.response.send_message(
+                "❌ 删除失败，请稍后再试。", ephemeral=True
+            )
 
 
 class PrizePageButton(ui.Button):
-    def __init__(self, label: str, direction: int, disabled: bool):
-        super().__init__(label=label, style=discord.ButtonStyle.secondary, disabled=disabled)
+    def __init__(self, label: str, direction: int, disabled: bool) -> None:
+        super().__init__(
+            label=label,
+            style=discord.ButtonStyle.secondary,
+            disabled=disabled,
+        )
         self.direction = direction
 
-    async def callback(self, interaction: discord.Interaction):
+    async def callback(self, interaction: discord.Interaction) -> None:
         view = self.view
         if not isinstance(view, PrizeDeleteView):
             await interaction.response.defer()
@@ -379,190 +563,234 @@ class PrizePageButton(ui.Button):
         await interaction.response.edit_message(view=view)
 
 
-class LotteryPreviewView(ui.View):
-    def __init__(self, lottery_id: int):
-        super().__init__(timeout=3600)
+class PrizeDeleteView(ui.View):
+    def __init__(
+        self, lottery_id: int, prizes: Sequence[Any], page: int = 0
+    ) -> None:
+        super().__init__(timeout=120)
+        self.lottery_id = lottery_id
+        self.prizes = list(prizes)
+        self.page = page
+        self.per_page = 25
+        self.max_page = max(0, (len(self.prizes) - 1) // self.per_page)
+        self._build()
+
+    def _build(self) -> None:
+        self.clear_items()
+        self.add_item(
+            PrizeDeleteSelect(self.lottery_id, self.prizes, self.page, self.per_page)
+        )
+        self.add_item(PrizePageButton("上一页", -1, self.page <= 0))
+        self.add_item(PrizePageButton("下一页", 1, self.page >= self.max_page))
+
+
+class PrizeManageView(ui.View):
+    def __init__(self, lottery_id: int) -> None:
+        super().__init__(timeout=300)
         self.lottery_id = lottery_id
 
-    @ui.button(label="管理奖品", style=discord.ButtonStyle.primary)
-    async def manage_prizes(self, interaction: discord.Interaction, button: ui.Button):
-        bot: Any = interaction.client
-        lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
-        prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
-        prize_hosting_enabled = bool(lottery.get("prize_hosting_enabled")) if lottery else False
-        creator_id = int(lottery.get("creator_id", 0)) if lottery else 0
-        embed = build_prize_manage_embed(prizes, prize_hosting_enabled, creator_id)
-        await interaction.response.send_message(embed=embed, view=PrizeManageView(self.lottery_id), ephemeral=True)
+    @ui.button(label="新增奖品", style=discord.ButtonStyle.success)
+    async def add_prize(
+        self, interaction: discord.Interaction, button: ui.Button
+    ) -> None:
+        del button
+        await interaction.response.send_modal(PrizeModal(self.lottery_id))
 
-    @ui.button(label="启动抽奖", style=discord.ButtonStyle.success)
-    async def activate_lottery(self, interaction: discord.Interaction, button: ui.Button):
-        bot: Any = interaction.client
-        lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
-        if not lottery:
-            await interaction.response.send_message("❌ 抽奖不存在。", ephemeral=True)
-            return
-        if lottery.get("creator_id") != interaction.user.id:
-            await interaction.response.send_message("❌ 只有创建者可以启动抽奖。", ephemeral=True)
-            return
-        if lottery.get("status") != "preview":
-            await interaction.response.send_message("⚠️ 当前抽奖无法启动。", ephemeral=True)
-            return
-        prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
+    @ui.button(label="批量删除", style=discord.ButtonStyle.secondary)
+    async def bulk_delete_prize(
+        self, interaction: discord.Interaction, button: ui.Button
+    ) -> None:
+        del button
+        service = get_service(interaction.client)
+        prizes = await service.repository.list_prizes(self.lottery_id)
         if not prizes:
-            await interaction.response.send_message("⚠️ 请先添加至少一个奖品。", ephemeral=True)
-            return
-        winners_count = int(lottery.get("winners_count", 1))
-        if not has_sufficient_prize_count(len(prizes), winners_count):
-            await interaction.response.send_message("⚠️ 奖品数量必须大于或等于中奖人数。", ephemeral=True)
-            return
-        if lottery.get("draw_type") == DrawTimeType.DURATION.value:
-            draw_time_notice = f"相对开奖时长将以第一次执行 /lottery 开始 lottery_id:{self.lottery_id} 的时间为准。"
-        else:
-            draw_time = lottery.get('draw_time')
-            draw_time_text = (
-                format_lottery_draw_time(draw_time)
-                if isinstance(draw_time, datetime.datetime)
-                else "未知时间"
+            await interaction.response.send_message(
+                "⚠️ 当前没有奖品可删除。", ephemeral=True
             )
-            draw_time_notice = (
-                f"请在 {draw_time_text} 前执行 "
-                f"/lottery 开始 lottery_id:{self.lottery_id}。"
-            )
-        await interaction.response.send_message(
-            f"✅ 配置检查通过。请执行 /lottery 开始 lottery_id:{self.lottery_id} 发布抽奖参与入口。{draw_time_notice}",
-            ephemeral=True,
+            return
+        await interaction.response.send_modal(
+            PrizeBulkDeleteModal(self.lottery_id)
         )
 
-    @ui.button(label="修改配置", style=discord.ButtonStyle.secondary)
-    async def edit_lottery(self, interaction: discord.Interaction, button: ui.Button):
-        bot: Any = interaction.client
-        lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
-        if not lottery:
-            await interaction.response.send_message("❌ 抽奖不存在。", ephemeral=True)
+    @ui.button(label="删除奖品", style=discord.ButtonStyle.danger)
+    async def delete_prize(
+        self, interaction: discord.Interaction, button: ui.Button
+    ) -> None:
+        del button
+        service = get_service(interaction.client)
+        prizes = await service.repository.list_prizes(self.lottery_id)
+        if not prizes:
+            await interaction.response.send_message(
+                "⚠️ 当前没有奖品可删除。", ephemeral=True
+            )
             return
-        if lottery.get("creator_id") != interaction.user.id:
-            await interaction.response.send_message("❌ 只有创建者可以修改。", ephemeral=True)
-            return
-        if lottery.get("status") != "preview":
-            await interaction.response.send_message("⚠️ 只有预览状态可修改。", ephemeral=True)
-            return
-        await interaction.response.send_modal(LotteryEditModal(self.lottery_id, lottery))
+        view = PrizeDeleteView(self.lottery_id, prizes)
+        await interaction.response.send_message(
+            "选择要删除的奖品：", view=view, ephemeral=True
+        )
 
-    @ui.button(label="关闭抽奖", style=discord.ButtonStyle.danger)
-    async def cancel_lottery(self, interaction: discord.Interaction, button: ui.Button):
-        bot: Any = interaction.client
-        lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
-        if not lottery:
-            await interaction.response.send_message("❌ 抽奖不存在。", ephemeral=True)
-            return
-        if lottery.get("creator_id") != interaction.user.id:
-            await interaction.response.send_message("❌ 只有创建者可以关闭。", ephemeral=True)
-            return
-        await lottery_db.update_lottery_status(bot.db_pool, self.lottery_id, "cancelled")
-        await lottery_db.delete_preview_queue(bot.db_pool, interaction.user.id)
-        await interaction.response.send_message("✅ 抽奖已关闭。", ephemeral=True)
-        if getattr(bot, "lottery_scheduler", None):
-            bot.lottery_scheduler.wake_up()
+    @ui.button(label="刷新", style=discord.ButtonStyle.primary)
+    async def refresh_prizes(
+        self, interaction: discord.Interaction, button: ui.Button
+    ) -> None:
+        del button
+        service = get_service(interaction.client)
+        event = await service.get_event(self.lottery_id)
+        prizes = await service.repository.list_prizes(self.lottery_id)
+        embed = build_prize_manage_embed(
+            prizes, event.prize_hosting_enabled, event.creator_id
+        )
+        if interaction.message:
+            await interaction.response.edit_message(embed=embed, view=self)
+        else:
+            await interaction.response.send_message(
+                embed=embed, view=self, ephemeral=True
+            )
+
+
+
+
+class LotteryEditModal(ui.Modal):
+    def __init__(self, event: LotteryEvent) -> None:
+        super().__init__(title="修改抽奖配置", timeout=300)
+        self.event = event
+        self.roles_input = ui.TextInput(
+            label="身份组ID(逗号分隔)",
+            required=False,
+            default=",".join(str(role_id) for role_id in event.required_role_ids),
+        )
+        self.join_days_input = ui.TextInput(
+            label="加入服务器至少多少天",
+            required=True,
+            default=str(event.min_join_days),
+        )
+        self.winners_input = ui.TextInput(
+            label="中奖人数",
+            required=True,
+            default=str(event.winners_count),
+        )
+        self.repeat_input = ui.TextInput(
+            label="是否允许重复中奖(是/否)",
+            required=True,
+            default="是" if event.allow_repeat else "否",
+        )
+        self.draw_time_input = ui.TextInput(
+            label="开奖时间(分钟后或MM-DD-HH:MM)",
+            required=True,
+            default=build_draw_time_input_default(event),
+        )
+        self.add_item(self.roles_input)
+        self.add_item(self.join_days_input)
+        self.add_item(self.winners_input)
+        self.add_item(self.repeat_input)
+        self.add_item(self.draw_time_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            service = get_service(interaction.client)
+            min_join_days = int(self.join_days_input.value)
+            winners_count = int(self.winners_input.value)
+            allow_repeat = self.repeat_input.value.strip() in {
+                "是",
+                "yes",
+                "YES",
+                "y",
+                "Y",
+            }
+            role_ids = parse_role_ids(self.roles_input.value, None)
+            raw_draw_time = self.draw_time_input.value.strip()
+            draw_after_minutes = (
+                int(raw_draw_time) if raw_draw_time.isdigit() else None
+            )
+            draw_at = None if draw_after_minutes is not None else raw_draw_time
+            draw_type, draw_time, duration = parse_draw_time(
+                draw_after_minutes, draw_at
+            )
+            config_data = LotteryConfig(
+                title=self.event.title,
+                participation_mode=self.event.participation_mode,
+                required_role_ids=role_ids,
+                min_join_days=min_join_days,
+                winners_count=winners_count,
+                allow_repeat=allow_repeat,
+                random_mode=self.event.random_mode,
+                draw_type=draw_type,
+                draw_time=draw_time,
+                draw_duration_minutes=duration,
+            )
+            validate_lottery_config(config_data)
+            await service.update_preview(
+                self.event.lottery_id,
+                interaction.user.id,
+                config_data,
+                self.event.prize_hosting_enabled,
+            )
+            await interaction.response.send_message(
+                "✅ 抽奖配置已更新。", ephemeral=True
+            )
+        except LotteryConfigError as exc:
+            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"❌ 配置格式无效: {exc}", ephemeral=True
+            )
+        except Exception:
+            log.exception(
+                "修改抽奖配置失败 lottery=%s",
+                self.event.lottery_id,
+                extra={"event": "lottery_config_update_failed"},
+            )
+            await interaction.response.send_message(
+                "❌ 修改失败，请稍后再试。", ephemeral=True
+            )
 
 
 class QuizAnswerSelect(ui.Select):
-    def __init__(self, lottery_id: int, question: str, options: List[str]):
+    def __init__(self, lottery_id: int, options: Sequence[str]) -> None:
         shuffled = shuffle_options(options)
-        options_ui = [discord.SelectOption(label=opt[:100], value=opt) for opt in shuffled]
         super().__init__(
             placeholder="选择你的答案",
             min_values=1,
             max_values=1,
-            options=options_ui,
+            options=[
+                discord.SelectOption(label=option[:100], value=option)
+                for option in shuffled
+            ],
         )
         self.lottery_id = lottery_id
-        self.question = question
 
-    async def callback(self, interaction: discord.Interaction):
-        bot: Any = interaction.client
+    async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
-        lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
-        if not lottery:
-            await interaction.followup.send("❌ 抽奖不存在。", ephemeral=True)
-            return
-        if lottery.get("status") != "active":
-            await interaction.followup.send("⚠️ 抽奖未在进行中。", ephemeral=True)
-            return
-        guild = interaction.guild
-        if not guild:
-            await interaction.followup.send("❌ 无法获取服务器信息。", ephemeral=True)
-            return
-        member = await resolve_interaction_member(interaction)
-        if not member:
-            await interaction.followup.send("❌ 无法获取成员信息。", ephemeral=True)
-            return
-        required_roles = json.loads(lottery.get("required_role_ids", "[]"))
-        min_join_days = int(lottery.get("min_join_days", 0))
-        reason = await check_member_eligibility(guild, member, required_roles, min_join_days)
-        if reason:
-            await interaction.followup.send(f"❌ {reason}", ephemeral=True)
-            return
-        existing = await lottery_db.get_entry(bot.db_pool, self.lottery_id, interaction.user.id)
-        if existing:
-            if existing.get("answered_correct"):
-                await interaction.followup.send("⚠️ 你已经通过答题并参与抽奖。", ephemeral=True)
-            else:
-                await interaction.followup.send("⚠️ 你已经答题但未通过，无法再次参与。", ephemeral=True)
-            return
-        question_payload = lottery.get("question_payload")
-        if isinstance(question_payload, str):
-            question_payload = json.loads(question_payload)
-        answer = question_payload.get("answer") if question_payload else None
-        selected = self.values[0]
-        is_correct = selected == answer
-        await lottery_db.insert_entry(bot.db_pool, self.lottery_id, interaction.user.id, is_correct)
-        await interaction.followup.send("✅ 答题完成，已记录参与。" if is_correct else "❌ 回答错误，无法参与抽奖。", ephemeral=True)
+        try:
+            service = get_service(interaction.client)
+            if not interaction.channel_id:
+                raise LotteryConfigError("无法确认参与频道。")
+            result = await service.enter(
+                self.lottery_id,
+                interaction.user.id,
+                guild=interaction.guild,
+                member=await resolve_interaction_member(interaction),
+                channel_id=interaction.channel_id,
+                answer=self.values[0],
+            )
+            await interaction.followup.send(result.message, ephemeral=True)
+        except LotteryConfigError as exc:
+            await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+        except Exception:
+            log.exception(
+                "提交抽奖答案失败 lottery=%s",
+                self.lottery_id,
+                extra={"event": "lottery_quiz_answer_failed"},
+            )
+            await interaction.followup.send(
+                "❌ 提交失败，请稍后再试。", ephemeral=True
+            )
 
 
 class QuizAnswerView(ui.View):
-    def __init__(self, lottery_id: int, question: str, options: List[str]):
+    def __init__(
+        self, lottery_id: int, question: str, options: Sequence[str]
+    ) -> None:
         super().__init__(timeout=300)
-        self.add_item(QuizAnswerSelect(lottery_id, question, options))
-
-
-class JoinLotteryButton(ui.Button):
-    def __init__(self, lottery_id: int):
-        super().__init__(label="参与抽奖", style=discord.ButtonStyle.success)
-        self.lottery_id = lottery_id
-
-    async def callback(self, interaction: discord.Interaction):
-        bot: Any = interaction.client
-        await interaction.response.defer(ephemeral=True)
-        lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
-        if not lottery:
-            await interaction.followup.send("❌ 抽奖不存在。", ephemeral=True)
-            return
-        if lottery.get("status") != "active":
-            await interaction.followup.send("⚠️ 抽奖未在进行中。", ephemeral=True)
-            return
-        guild = interaction.guild
-        if not guild:
-            await interaction.followup.send("❌ 无法获取服务器信息。", ephemeral=True)
-            return
-        member = await resolve_interaction_member(interaction)
-        if not member:
-            await interaction.followup.send("❌ 无法获取成员信息。", ephemeral=True)
-            return
-        required_roles = json.loads(lottery.get("required_role_ids", "[]"))
-        min_join_days = int(lottery.get("min_join_days", 0))
-        reason = await check_member_eligibility(guild, member, required_roles, min_join_days)
-        if reason:
-            await interaction.followup.send(f"❌ {reason}", ephemeral=True)
-            return
-        existing = await lottery_db.get_entry(bot.db_pool, self.lottery_id, interaction.user.id)
-        if existing:
-            await interaction.followup.send("⚠️ 你已经参与过该抽奖。", ephemeral=True)
-            return
-        await lottery_db.insert_entry(bot.db_pool, self.lottery_id, interaction.user.id, True)
-        await interaction.followup.send("✅ 已成功参与抽奖。", ephemeral=True)
-
-
-class JoinLotteryView(ui.View):
-    def __init__(self, lottery_id: int):
-        super().__init__(timeout=None)
-        self.add_item(JoinLotteryButton(lottery_id))
+        self.question = question
+        self.add_item(QuizAnswerSelect(lottery_id, options))
