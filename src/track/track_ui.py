@@ -3,6 +3,13 @@ import discord
 from discord import ui
 import aiomysql
 from src.track.db import check_and_create_user
+from src.track.rules import TrackError, error_text, safe_sql_error
+from src.track.service import (
+    count_managed_items,
+    count_update_notifications,
+    ensure_feed,
+    set_track_new_thread,
+)
 from src.config import get_utc8_now_str
 from typing import Any
 import logging
@@ -21,17 +28,20 @@ def _first_embed(interaction: discord.Interaction) -> discord.Embed | None:
     return message.embeds[0]
 
 
-def _channel_id(interaction: discord.Interaction) -> int | None:
-    channel = interaction.channel
-    return channel.id if channel is not None else None
-
-
 def _thread_and_guild(interaction: discord.Interaction) -> tuple[int | None, int]:
     channel = interaction.channel
     if channel is None:
         return None, 0
     guild = interaction.guild or getattr(channel, "guild", None)
     return channel.id, guild.id if guild is not None else 0
+
+
+_PERMISSION_COLUMNS = (
+    "thread_permission_group_1",
+    "thread_permission_group_2",
+    "thread_permission_group_3",
+    "thread_permission_group_4",
+)
 # --- 创建更新推流UI ---
 class SubscriptionView(ui.View):
     def __init__(self):
@@ -49,9 +59,8 @@ class SubscriptionView(ui.View):
         new_status = None
         await interaction.response.defer()
 
-        await check_and_create_user(bot.db_pool,user_id)
-
         try:
+            await check_and_create_user(bot.db_pool,user_id)
             async with bot.db_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
                     toggle_sql = """
@@ -68,10 +77,15 @@ class SubscriptionView(ui.View):
                 await conn.commit()
 
         except Exception as err:
-            logging.error(f"数据库错误于[subscribe_release_button]: {err}")
-            if not interaction.response.is_done():
-                await interaction.followup.send(f"❌ SQL_Error:{err}\n数据库操作失败，请稍后再试", ephemeral=True)
-            return  
+            log.error(
+                "数据库错误于[subscribe_release_button] error=%s",
+                safe_sql_error(err),
+            )
+            await interaction.followup.send(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+            )
+            return
 
         if new_status is True:
             await interaction.followup.send("✅ 已订阅发行版更新通知！", ephemeral=True)
@@ -92,9 +106,8 @@ class SubscriptionView(ui.View):
         new_status = None
         await interaction.response.defer()
         
-        await check_and_create_user(bot.db_pool,user_id)
-
         try:
+            await check_and_create_user(bot.db_pool,user_id)
             async with bot.db_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
                     toggle_sql = """
@@ -111,9 +124,14 @@ class SubscriptionView(ui.View):
                 await conn.commit()
 
         except Exception as err:
-            logging.error(f"数据库错误于[subscribe_test_button]: {err}")
-            if not interaction.response.is_done():
-                await interaction.followup.send(f"❌ SQL_Error:{err}\n数据库操作失败，请稍后再试", ephemeral=True)
+            log.error(
+                "数据库错误于[subscribe_test_button] error=%s",
+                safe_sql_error(err),
+            )
+            await interaction.followup.send(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+            )
             return
 
         if new_status is True:
@@ -133,9 +151,10 @@ class SubscriptionView(ui.View):
             return
         author_id = getattr(interaction.channel, "owner_id", None)
         new_status = None
-        await check_and_create_user(bot.db_pool,user_id) #因为有交互作者肯定在DB中，只考虑交互者的情况
 
         try:
+            # 交互作者一定已在 DB 中，这里只补交互者本身。
+            await check_and_create_user(bot.db_pool,user_id)
             async with bot.db_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
                     insert_sql = "INSERT INTO author_follows (follower_id, author_id) VALUES (%s, %s)"# 插入关注记录
@@ -153,9 +172,14 @@ class SubscriptionView(ui.View):
                 await conn.commit()
 
         except Exception as err:
-            logging.error(f"数据库错误于[follow_author_button]: {err}")
-            if not interaction.response.is_done():
-                await interaction.followup.send(f"❌ SQL_Error:{err}\n数据库操作失败，请稍后再试", ephemeral=True)
+            log.error(
+                "数据库错误于[follow_author_button] error=%s",
+                safe_sql_error(err),
+            )
+            await interaction.followup.send(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+            )
             return
 
         if new_status is True:
@@ -223,7 +247,7 @@ class ManagementPaginatorView(ui.View):
                     await cursor.execute(sql, (self.user_id, limit, offset))
                 self.current_page_items = await cursor.fetchall()
         except Exception as e:
-            logging.error(f"Error fetching management page data: {e}")
+            log.error("管理分页数据读取失败 error=%s", safe_sql_error(e))
             self.current_page_items = []
 
     def create_embed(self):
@@ -338,8 +362,11 @@ class ManagementPaginatorView(ui.View):
             await interaction.edit_original_response(embed=embed, view=self)
 
         except Exception as err:
-            logging.error(f"数据库错误于 delete_callback: {err}")
-            await interaction.followup.send(f"❌ SQL_Error: {err}\n数据库操作失败，请联系开发者", ephemeral=True)
+            log.error("delete_callback 数据库错误 error=%s", safe_sql_error(err))
+            await interaction.followup.send(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+            )
 
     async def page_callback(self, interaction: discord.Interaction):
         custom_id = _custom_id(interaction)
@@ -451,7 +478,7 @@ class UpdatesPaginatorView(ui.View):
                     await cursor.execute(sql, (self.user_id, self.user_id, limit, offset))
                     self.current_page_items = await cursor.fetchall()
         except Exception as e:
-            logging.error(f"Error fetching page data: {e}")
+            log.error("更新分页数据读取失败 error=%s", safe_sql_error(e))
             self.current_page_items = []
  
     def update_view(self): #根据当前状态，更新组件属性并决定显示哪些组件 
@@ -534,7 +561,11 @@ class UpdatesPaginatorView(ui.View):
         description = "你有新的动态未查看，请选择要查看的类别："
         if self.thread_updates_count == 0 and self.author_updates_count == 0:
             description = "🎉 你已经看完了所有最新动态！"
-        embed = discord.Embed(title="📬 查看更新", description=description, color=discord.Color.blurple())
+        title = self.bot.VIEW_UPDATES_TITLE or "📬 查看更新"
+        template = self.bot.VIEW_UPDATES_TEXT
+        if template:
+            description = template.replace("{{data}}", description)
+        embed = discord.Embed(title=title, description=description, color=discord.Color.blurple())
         embed.set_footer(text="选择一个选项以继续")
         return embed
 
@@ -578,7 +609,7 @@ class UpdatesPaginatorView(ui.View):
             else:
                 await interaction.response.edit_message(embed=embed,view=self)
         except Exception as e:
-            logging.error(f"error in _update_and_respond:{e}")
+            log.error("更新面板刷新失败 error=%s", safe_sql_error(e))
 
     async def select_callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -638,8 +669,11 @@ class UpdatesPaginatorView(ui.View):
             await self._update_and_respond(interaction)
 
         except Exception as err:
-            logging.error(f"数据库错误于 mark_selected: {err}")
-            await interaction.followup.send(f"❌ Error: {err}", ephemeral=True)
+            log.error("mark_selected 数据库错误 error=%s", safe_sql_error(err))
+            await interaction.followup.send(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+            )
 
     async def mark_all_as_read_callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -665,8 +699,14 @@ class UpdatesPaginatorView(ui.View):
             await interaction.edit_original_response(embed=embed, view=self)
 
         except Exception as err:
-            logging.error(f"数据库错误于 mark_all_as_read_callback: {err}")
-            await interaction.edit_original_response(content=f"❌ 数据库操作失败: {err}", view=None, embed=None)
+            log.error(
+                "mark_all_as_read 数据库错误 error=%s", safe_sql_error(err)
+            )
+            await interaction.edit_original_response(
+                content=f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                view=None,
+                embed=None,
+            )
 
 # --- DM:用户控制面板UI ---
 class UserPanel(ui.View):
@@ -677,23 +717,16 @@ class UserPanel(ui.View):
         bot: Any = interaction.client
         user = interaction.user
         await interaction.response.defer(ephemeral=True)
-        total_items_count = 0
         try:
-            async with bot.db_pool.acquire() as conn:
-                async with conn.cursor() as cursor:
-                    if item_type == 'thread':
-                        sql ="""
-                        SELECT COUNT(subscription_id)
-                        FROM thread_subscriptions
-                        WHERE user_id = %s AND (subscribe_release = TRUE OR subscribe_test = TRUE)
-                    """
-                        await cursor.execute(sql, (user.id,))
-                        total_items_count = (await cursor.fetchone())[0]
-                    else: # author
-                        await cursor.execute("SELECT COUNT(follow_id) FROM author_follows WHERE follower_id = %s", (user.id,))
-                        total_items_count = (await cursor.fetchone())[0]
+            total_items_count = await count_managed_items(
+                bot.db_pool, user.id, item_type
+            )
         except Exception as err:
-            await interaction.followup.send(f"❌ 数据获取失败: {err}", ephemeral=True)
+            log.error("管理面板计数失败 user_id=%s error=%s", user.id, safe_sql_error(err))
+            await interaction.followup.send(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+            )
             return
         if not total_items_count:
             title = bot.MANAGE_SUBS_TITLE if item_type == 'thread' else bot.MANAGE_AUTHORS_TITLE
@@ -720,36 +753,15 @@ class UserPanel(ui.View):
         await interaction.response.defer(ephemeral=True)
 
         try:
-            async with bot.db_pool.acquire() as conn, conn.cursor() as cursor:
-                thread_count_sql = """
-                SELECT COUNT(t.thread_id)
-                FROM thread_subscriptions ts JOIN managed_threads t ON ts.thread_id = t.thread_id
-                WHERE ts.user_id = %s AND ts.has_new_update = TRUE AND (
-                    (ts.subscribe_release = TRUE AND t.last_update_type = 'release') OR
-                    (ts.subscribe_test = TRUE AND t.last_update_type = 'test')
-                )
-            """
-                await cursor.execute(thread_count_sql, (user.id,))
-                thread_updates_count = (await cursor.fetchone())[0]
-            # 查询作者动态的总数 (排除已在订阅更新中显示的部分)
-                author_count_sql = """
-                SELECT COUNT(ftn.thread_id)
-                FROM follower_thread_notifications ftn
-                WHERE ftn.follower_id = %s AND ftn.thread_id NOT IN (
-                    SELECT ts.thread_id
-                    FROM thread_subscriptions ts JOIN managed_threads t ON ts.thread_id = t.thread_id
-                    WHERE ts.user_id = %s AND ts.has_new_update = TRUE AND (
-                        (ts.subscribe_release = TRUE AND t.last_update_type = 'release') OR
-                        (ts.subscribe_test = TRUE AND t.last_update_type = 'test')
-                    )
-                )
-            """
-                await cursor.execute(author_count_sql, (user.id, user.id))
-                author_updates_count = (await cursor.fetchone())[0]
-
+            thread_updates_count, author_updates_count = await count_update_notifications(
+                bot.db_pool, user.id
+            )
         except Exception as err:
-            logging.error(f"数据库错误于 view_updates: {err}")
-            await interaction.followup.send(f"❌ 数据库查询失败：{err}", ephemeral=True)
+            log.error("更新计数失败 user_id=%s error=%s", user.id, safe_sql_error(err))
+            await interaction.followup.send(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+            )
             return
 
         #传递计数给Paginator
@@ -761,37 +773,13 @@ class UserPanel(ui.View):
             return
         await interaction.followup.send(embed=embed, view=paginator, ephemeral=True)
 
-    async def _get_update_counts(self, bot, user_id):
-        async with bot.db_pool.acquire() as conn, conn.cursor() as cursor:
-            thread_sql = """
-                SELECT COUNT(DISTINCT t.thread_id) FROM thread_subscriptions ts JOIN managed_threads t ON ts.thread_id = t.thread_id
-                WHERE ts.user_id = %s AND ts.has_new_update = TRUE AND (
-                    (ts.subscribe_release = TRUE AND t.last_update_type = 'release') OR
-                    (ts.subscribe_test = TRUE AND t.last_update_type = 'test')
-                )
-            """
-            await cursor.execute(thread_sql, (user_id,))
-            thread_count = (await cursor.fetchone())[0]
-
-            author_sql = """
-                SELECT COUNT(*) FROM follower_thread_notifications
-                WHERE follower_id = %s AND thread_id NOT IN (
-                    SELECT ts.thread_id FROM thread_subscriptions ts JOIN managed_threads t ON ts.thread_id = t.thread_id
-                    WHERE ts.user_id = %s AND ts.has_new_update = TRUE AND (
-                        (ts.subscribe_release = TRUE AND t.last_update_type = 'release') OR
-                        (ts.subscribe_test = TRUE AND t.last_update_type = 'test')
-                    )
-                )
-            """
-            await cursor.execute(author_sql, (user_id, user_id))
-            author_count = (await cursor.fetchone())[0]
-            return thread_count, author_count
-
     @ui.button(label="刷新", style=discord.ButtonStyle.success, emoji="🔄", row=1)
     async def refresh_panel(self, interaction: discord.Interaction, button: ui.Button):
         bot: Any = interaction.client
         try:
-            thread_count, author_count = await self._get_update_counts(bot, interaction.user.id)
+            thread_count, author_count = await count_update_notifications(
+                bot.db_pool, interaction.user.id
+            )
             desc = bot.DM_PANEL_TEXT.replace("{{user}}", interaction.user.mention)\
                                     .replace("{{thread_update_number}}", str(thread_count))\
                                     .replace("{{author_update_number}}", str(author_count))
@@ -799,7 +787,12 @@ class UserPanel(ui.View):
                            .set_footer(text=f"将在5分钟后消失... |At {get_utc8_now_str()}")
             await interaction.response.edit_message(embed=embed, view=self)
         except Exception as err:
-            await interaction.response.send_message(f"❌ SQL_Error:{err}\n刷新失败，无法连接到数据库。", ephemeral=True, delete_after=10)
+            log.error("刷新控制面板失败 error=%s", safe_sql_error(err))
+            await interaction.response.send_message(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+                delete_after=10,
+            )
 
 # --- 追踪新帖子的UI ---
 class TrackNewThreadView(ui.View):
@@ -837,35 +830,37 @@ class TrackNewThreadView(ui.View):
         await interaction.response.edit_message(embed=original_embed, view=None)
 
         try:
-            async with bot.db_pool.acquire() as conn:
-                async with conn.cursor(aiomysql.DictCursor) as cursor:
-                    #先进行查询managed_thread表中是否含有，有的话则表示该帖子不是第一次创建更新推流
-                    await cursor.execute("SELECT EXISTS(SELECT 1 FROM managed_threads WHERE thread_id = %s) AS select_result;",(thread_id))
-                    result = await cursor.fetchone()
-                    select_result = result['select_result']
-                    if select_result == 0: #第一次创建更新推流
-                        await cursor.execute(
-                            """INSERT INTO managed_threads (thread_id, guild_id, author_id)
-                            VALUES (%s, %s, %s) AS new_values
-                            ON DUPLICATE KEY UPDATE
-                            guild_id = new_values.guild_id,
-                            author_id = new_values.author_id""",
-                            (thread_id, guild_id, thread_owner_id)
-                        )
-                        #开始遍历所有关注了该作者的用户，并且在新follower_thread_notifications表中插入，表示这是需要通知的新帖子
-                        insert_notification_sql = """
-                        INSERT INTO follower_thread_notifications (follower_id, thread_id, guild_id)
-                        SELECT follower_id, %s, %s FROM author_follows WHERE author_id = %s
-                    """
-                        await cursor.execute(insert_notification_sql, (thread_id, guild_id, thread_owner_id))
-                await conn.commit()
-        except Exception as e:
-            logging.error(f"数据库错误在track_thread_choice_yes :{e}")
+            # 与 /创建更新推流 共用同一创建路径。
+            feed = await ensure_feed(bot.db_pool, thread_id, guild_id, thread_owner_id)
+        except TrackError as err:
+            await interaction.edit_original_response(
+                content=f"❌ {error_text(err.code)}", embed=None, view=None
+            )
+            return
+        except Exception as err:
+            log.error(
+                "track_thread_choice_yes 数据库错误 thread_id=%s error=%s",
+                thread_id,
+                safe_sql_error(err),
+            )
+            await interaction.edit_original_response(
+                content=(
+                    f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}"
+                ),
+                embed=None,
+                view=None,
+            )
+            return
 
+        description = "✅ 操作成功:\n\n已经在下方为您创建订阅入口"
+        if not feed.created:
+            description = "ℹ️ 这个帖子已经开启了更新推流功能，订阅入口在下方。"
         original_embed = _first_embed(interaction)
         if original_embed is None:
-            return
-        original_embed.description = "✅ 操作成功:\n\n已经在下方为您创建订阅入口"
+            original_embed = discord.Embed(
+                title=bot.EMBED_TITLE, description=description
+            )
+        original_embed.description = description
         original_embed.color = discord.Color.green()
         original_embed.set_footer(text=f"操作者: {interaction.user.mention} | At:{get_utc8_now_str()}")
         await interaction.edit_original_response(embed=original_embed, view=None)
@@ -888,18 +883,13 @@ class TrackNewThreadView(ui.View):
         bot: Any = interaction.client
         user_id = interaction.user.id
         try:
-            async with bot.db_pool.acquire() as conn:
-                async with conn.cursor() as cursor:
-                    sql = """
-                        INSERT INTO users (user_id, track_new_thread) 
-                        VALUES (%s, FALSE)
-                        ON DUPLICATE KEY UPDATE track_new_thread = FALSE;
-                    """
-                    await cursor.execute(sql, (user_id,))
-                await conn.commit()
-        except Exception as e:
-            logging.error(f"数据库错误于[track_thread_choice_never]: {e}")
-            await interaction.response.send_message(f"❌ SQL_Error: {e}\n数据库操作失败，请联系开发者。", ephemeral=True)
+            await set_track_new_thread(bot.db_pool, user_id, False)
+        except Exception as err:
+            log.error("新帖提醒关闭失败 user_id=%s error=%s", user_id, safe_sql_error(err))
+            await interaction.response.send_message(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+                ephemeral=True,
+            )
             return
 
         # 编辑原始消息，告知用户已选择，并移除按钮
@@ -942,7 +932,7 @@ class AddPermissionModal(discord.ui.Modal, title="添加权限用户"):
 
         try:
             first_empty_slot = current_permissions.index(None)
-            slot_to_update = f"thread_permission_group_{first_empty_slot + 1}"
+            slot_to_update = _PERMISSION_COLUMNS[first_empty_slot]
 
             async with self.parent_view.bot.db_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
@@ -958,8 +948,10 @@ class AddPermissionModal(discord.ui.Modal, title="添加权限用户"):
         except ValueError:
             await interaction.followup.send("❌ 权限组已满(4/4),无法添加新成员。", ephemeral=True)
         except Exception as e:
-            logging.error(f"在 AddPermissionModal 中发生数据库错误: {e}")
-            await interaction.followup.send("❌ 添加失败，发生内部错误。", ephemeral=True)
+            log.error("AddPermissionModal 数据库错误 error=%s", safe_sql_error(e))
+            await interaction.followup.send(
+                f"❌ {error_text('database')}", ephemeral=True
+            )
 
 # --- 帖子的权限组管理UI ---
 class PermissionManageView(discord.ui.View):
@@ -1105,8 +1097,10 @@ class PermissionManageView(discord.ui.View):
                     await self.update_view(interaction,use_followup=True)
 
                 except Exception as e:
-                    logging.error(f"在 remove_callback 中发生数据库错误: {e}")
-                    await interaction.followup.send("❌ 移除失败，发生内部错误。", ephemeral=True)
+                    log.error("remove_callback 数据库错误 error=%s", safe_sql_error(e))
+                    await interaction.followup.send(
+                        f"❌ {error_text('database')}", ephemeral=True
+                    )
 
             button = discord.ui.Button(label="移除", style=discord.ButtonStyle.red, emoji="📤", disabled=True)
             button.callback = remove_callback

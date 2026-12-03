@@ -1,8 +1,8 @@
 import aiomysql
 import logging
-log = logging.getLogger(__name__)
 DEFAULT_GUILD_ID = 1134557553011998840
 GUILD_ID_MIGRATION_KEY = "guild_id_backfill_v1"
+LAST_UPDATE_AT_MIGRATION_KEY = "managed_threads_last_update_at_v1"
 
 async def setup_database(pool: aiomysql.pool.Pool):
     """检查并创建所有需要的数据库表"""
@@ -34,7 +34,7 @@ async def setup_database(pool: aiomysql.pool.Pool):
                         author_id BIGINT UNSIGNED NOT NULL,
                         last_update_url VARCHAR(255) DEFAULT NULL,
                         last_update_message TEXT DEFAULT NULL,
-                        last_update_at TIMESTAMP NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP,
+                        last_update_at TIMESTAMP NULL DEFAULT NULL,
                         last_update_type ENUM('release', 'test') DEFAULT NULL,
                         FOREIGN KEY (author_id) REFERENCES users(user_id) ON DELETE CASCADE
                     );
@@ -140,6 +140,22 @@ async def setup_database(pool: aiomysql.pool.Pool):
                         (GUILD_ID_MIGRATION_KEY,)
                     )
 
+                # last_update_at 只在真正发布更新时写入。旧表带
+                # ON UPDATE CURRENT_TIMESTAMP，会让无关字段的更新改写发布时间。
+                await cursor.execute(
+                    "SELECT 1 FROM schema_migrations WHERE migration_key = %s",
+                    (LAST_UPDATE_AT_MIGRATION_KEY,)
+                )
+                if not await cursor.fetchone():
+                    await cursor.execute("""
+                        ALTER TABLE managed_threads
+                        MODIFY COLUMN last_update_at TIMESTAMP NULL DEFAULT NULL
+                    """)
+                    await cursor.execute(
+                        "INSERT IGNORE INTO schema_migrations (migration_key) VALUES (%s)",
+                        (LAST_UPDATE_AT_MIGRATION_KEY,)
+                    )
+
                 #表6：帖子单独的权限组
                 await cursor.execute("""
                     SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS 
@@ -164,7 +180,10 @@ async def setup_database(pool: aiomysql.pool.Pool):
         raise
 
 async def check_and_create_user(db_pool: aiomysql.pool.Pool, user_id: int):
-    """检查用户是否存在，如果不存在则在数据库中创建"""
+    """检查用户是否存在，如果不存在则在数据库中创建。
+
+    失败时向调用方抛出异常，由业务层显式告知用户，不假定创建成功。
+    """
     if not user_id:
         return
     try:
@@ -174,3 +193,4 @@ async def check_and_create_user(db_pool: aiomysql.pool.Pool, user_id: int):
             await conn.commit()
     except Exception as err:
         logging.critical(f"数据库错误于 check_and_create_user: {err}")
+        raise

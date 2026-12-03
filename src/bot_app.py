@@ -107,13 +107,8 @@ class MyBot(commands.Bot):
         这是迁移期的兼容层；业务层新增代码应直接读取 config。
         """
 
-        self.TARGET_GUILD_ID = (
-            config.bot.target_guild_ids[0] if config.bot.target_guild_ids else None
-        )
-        self.TARGET_GUILD_IDS = list(config.bot.target_guild_ids)
         self.ADMIN_IDS = set(config.bot.admin_ids)
         self.ALLOWED_CHANNELS = set(config.bot.allowed_channels)
-        self.LLM_ALLOW_CHANNELS = set(config.llm.allow_channels)
         track = config.track
         self.EMBED_TITLE = track.embed_title
         self.EMBED_TEXT = track.embed_text
@@ -127,17 +122,9 @@ class MyBot(commands.Bot):
         self.VIEW_UPDATES_TEXT = track.view_updates_text
         self.MANAGE_SUBS_TITLE = track.manage_subs_title
         self.MANAGE_AUTHORS_TITLE = track.manage_authors_title
-        self.TRACK_NEW_THREAD_EMBED_TITLE = track.new_thread_embed_title
-        self.TRACK_NEW_THREAD_EMBED_TEXT = track.new_thread_embed_text
         self.UPDATE_MENTION_MAX_NUMBER = track.mention_max
         self.UPDATE_MENTION_DELAY = track.mention_delay_ms
         self.UPDATES_PER_PAGE = track.updates_per_page
-        self.TRACK_NEW_THREAD_FROM_ALLOWED_CHANNELS = (
-            1 if track.new_thread_from_allowed_channels else 0
-        )
-        self.LOTTERY_SETUP = 1 if config.lottery.enabled else 0
-        self.SUMMARY_SETUP = 1 if config.summary.enabled else 0
-        self.LLM_CHAT_SETUP = 1 if config.chat.enabled else 0
         # History 的 Worker/缓存结构参数属于 L3；其余动态限制在此同步。
         self.history.settings = config.scheduler
         self.tools.configure(config)
@@ -899,7 +886,16 @@ class MyBot(commands.Bot):
         if thread.parent_id not in config.bot.allowed_channels:
             return
         pool = self.database.require_pool()
-        await check_and_create_user(pool, thread.owner_id)
+        try:
+            await check_and_create_user(pool, thread.owner_id)
+        except Exception:
+            self.health.record_failure("thread_notifier", "user_init_failed")
+            log.exception(
+                "新帖作者初始化失败 thread_id=%s",
+                thread.id,
+                extra={"event": "track_user_init_failed"},
+            )
+            return
         async with pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(

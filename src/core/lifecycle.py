@@ -159,8 +159,8 @@ def _iso(value: datetime.datetime | None) -> str | None:
 class HealthRegistry:
     """有界模块健康登记表。
 
-    注册数量达到上限后拒绝新模块，避免无界增长；拒绝会记录在
-    last_rejection 中，供 /admin health 展示。
+    注册数量达到上限后拒绝新模块，避免无界增长；拒绝原因记录在
+    last_rejection 中。
     """
 
     def __init__(

@@ -243,7 +243,7 @@ class HistoryService:
             "checkpoints": self.checkpoints.snapshot(),
         }
 
-    async def _worker(self, worker_id: int) -> None:
+    async def _worker(self, _worker_id: int) -> None:
         while not self._stop.is_set():
             task = await self._next_task()
             if task is not None:

@@ -1,18 +1,31 @@
 import logging
-import time
 import discord
 from typing import Dict, Any, Optional
 from src.chat.tool_src.tool_base import BaseTool
 from src.config import get_config
+from src.core.blacklist import (
+    REASON_FULL,
+    REASON_INVALID_DURATION,
+    REASON_PROTECTED,
+    SilentBlacklist,
+    get_silent_blacklist,
+)
 from src.llm import MediaService
 from src.llm.types import ImagePart
 
 log = logging.getLogger(__name__)
 
 class DiscordTool(BaseTool):
-    def __init__(self, media: MediaService | None = None):
+    def __init__(
+        self,
+        media: MediaService | None = None,
+        blacklist: SilentBlacklist | None = None,
+    ):
         self.bot: Optional[discord.Client] = None
-        self.blacklist_storage: Dict[int, float] = {}
+        # 进程级静默黑名单：热更新保留，完整重启清空。
+        self.blacklist = (
+            blacklist if blacklist is not None else get_silent_blacklist()
+        )
         self._media: Optional[MediaService] = media
         self._owns_media = media is None
 
@@ -278,30 +291,28 @@ class DiscordTool(BaseTool):
         return info
 
     async def _handle_block_user(self, user_id: int, duration_minutes: int) -> str:
-        if duration_minutes <= 0:
+        result = self.blacklist.block(
+            user_id,
+            duration_minutes,
+            is_protected=user_id in get_config().bot.admin_ids,
+        )
+        if result.reason == REASON_INVALID_DURATION:
             return "[DiscordTool]Error: duration 必须大于 0 分钟。"
-        if duration_minutes > 1440:
-            duration_minutes = 1440
-        if user_id in get_config().bot.admin_ids:
+        if result.reason == REASON_PROTECTED:
             return "[DiscordTool]Error: 不可对Admin/Master使用"
-
-        expiry_time = time.time() + (duration_minutes * 60)
-        self.blacklist_storage[user_id] = expiry_time
-        
-        current_time = time.time()
-        expired_keys = [k for k, v in self.blacklist_storage.items() if v < current_time]
-        for k in expired_keys:
-            del self.blacklist_storage[k]
-
-        return f"[DiscordTool]Success: 用户 {user_id} 已被加入静默黑名单，时长 {duration_minutes} 分钟。"
+        if result.reason == REASON_FULL:
+            return "[DiscordTool]Error: 静默黑名单已满，本次操作未被接受。"
+        log.info(
+            "静默黑名单写入 user_id=%s minutes=%s size=%s",
+            user_id,
+            result.minutes,
+            result.size,
+            extra={"event": "silent_blacklist_block"},
+        )
+        return (
+            f"[DiscordTool]Success: 用户 {user_id} 已被加入静默黑名单，"
+            f"时长 {result.minutes} 分钟。"
+        )
 
     def is_user_blocked(self, user_id: int) -> bool:
-        if user_id not in self.blacklist_storage:
-            return False
-        
-        expiry = self.blacklist_storage[user_id]
-        if time.time() > expiry:
-            del self.blacklist_storage[user_id]
-            return False
-        
-        return True
+        return self.blacklist.is_blocked(user_id)
