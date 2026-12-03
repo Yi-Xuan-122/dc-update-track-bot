@@ -110,3 +110,4 @@ file_list.md
 test.py
 *.bak
 *.tmp
+/IMPLEMENTATION_REPORT.md
