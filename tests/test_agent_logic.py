@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,6 +10,7 @@ import pytest
 from src.agent.models import AgentError, AgentRequest, AgentState
 from src.agent.service import AgentService
 from src.config import AgentSettings
+from src.llm.media import MediaBlob
 from src.llm.types import (
     FinishReason,
     ImagePart,
@@ -320,15 +322,15 @@ async def test_total_deadline_covers_acquisition_wait() -> None:
     )
     await service._global.acquire()
     try:
-        with pytest.raises(AgentError) as exc_info:
-            await service.run(
-                AgentRequest(
-                    messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
-                    tool_mode="disabled",
-                ),
-                context(),
-            )
-        assert exc_info.value.code == "agent_timeout"
+        result = await service.run(
+            AgentRequest(
+                messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+                tool_mode="disabled",
+            ),
+            context(),
+        )
+        assert result.state is AgentState.TIMEOUT
+        assert result.error_code == "agent_timeout"
     finally:
         service._global.release()
 
@@ -804,3 +806,166 @@ async def test_custom_mode_enters_tool_execution_before_handler(
         context(),
     )
     assert result.state is AgentState.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_initial_url_images_are_resolved_for_budget() -> None:
+    class FakeMedia:
+        settings = SimpleNamespace(max_agent_bytes=1000)
+
+        async def fetch(self, url: str) -> MediaBlob:
+            return MediaBlob(
+                data=b"h" * 700,
+                mime_type="image/png",
+                source_url=url,
+            )
+
+    class ImageTools(FakeTools):
+        async def execute(self, call, context, snapshot) -> ToolResultRecord:
+            self.executed.append(call.name)
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=ToolStatus.SUCCESS,
+                content="ok",
+                images=(ImagePart(data=b"x" * 700, mime_type="image/png"),),
+            )
+
+    class ImageLLM(FakeLLM):
+        media = FakeMedia()
+
+    service = AgentService(
+        ImageLLM([tool_response(), text_response()]),
+        ImageTools(),  # type: ignore[arg-type]
+        AgentSettings(max_tool_rounds=4),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(
+                Message(
+                    role=Role.USER,
+                    parts=(
+                        TextPart("go"),
+                        ImagePart(url="https://example.com/a.png"),
+                    ),
+                ),
+            ),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+    assert result.tool_results[0].images == ()
+    assert "agent_budget" in result.tool_results[0].content
+
+
+@pytest.mark.asyncio
+async def test_concurrent_tool_results_are_admitted_as_completed() -> None:
+    class ConcurrentImageTools(FakeTools):
+        def __init__(self) -> None:
+            super().__init__()
+            self.settings = SimpleNamespace(agent_concurrency=2)
+
+        def can_parallel(self, name: str) -> bool:
+            return True
+
+        async def execute(self, call, context, snapshot) -> ToolResultRecord:
+            await asyncio.sleep(0.01)
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=ToolStatus.SUCCESS,
+                content="ok",
+                images=(ImagePart(data=b"x" * 700, mime_type="image/png"),),
+            )
+
+    class ImageLLM(FakeLLM):
+        media = SimpleNamespace(settings=SimpleNamespace(max_agent_bytes=1000))
+
+    calls = (
+        ToolCall(id="c1", name="echo", arguments={}),
+        ToolCall(id="c2", name="echo", arguments={}),
+    )
+    response = LLMResponse(
+        text="",
+        tool_calls=calls,
+        finish_reason=FinishReason.TOOL_CALLS,
+        usage=Usage(),
+        assistant=Message(
+            role=Role.ASSISTANT,
+            parts=(ToolCallPart(calls[0]), ToolCallPart(calls[1])),
+        ),
+    )
+    service = AgentService(
+        ImageLLM([response, text_response()]),
+        ConcurrentImageTools(),  # type: ignore[arg-type]
+        AgentSettings(max_tool_rounds=4),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+    assert len(result.tool_results) == 2
+    assert sum(len(record.images) for record in result.tool_results) == 1
+    assert any(
+        "agent_budget" in record.content for record in result.tool_results
+    )
+
+
+@pytest.mark.asyncio
+async def test_user_limit_returns_structured_failure() -> None:
+    class BlockingLLM:
+        async def complete(self, request: Any, *, attempts: int | None = None):
+            await asyncio.Event().wait()
+
+    service = AgentService(
+        BlockingLLM(),  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(max_user_agents=1),
+    )
+    first = asyncio.create_task(
+        service.run(
+            AgentRequest(
+                messages=(Message(role=Role.USER, parts=(TextPart("go"),)),)
+            ),
+            context(),
+        )
+    )
+    await asyncio.sleep(0.01)
+    second = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),)
+        ),
+        context(),
+    )
+    assert second.state is AgentState.FAILED
+    assert second.error_code == "agent_user_limit"
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+
+@pytest.mark.asyncio
+async def test_cancelled_acquire_releases_global_semaphore() -> None:
+    service = AgentService(
+        FakeLLM([]),  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(max_global_agents=1),
+    )
+    await service._lock.acquire()
+    task = asyncio.create_task(
+        service._acquire(1, time.monotonic() + 10)
+    )
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    service._lock.release()
+    assert service._global._value == 1
+    assert service._users == {}
+    await service._global.acquire()
+    service._global.release()

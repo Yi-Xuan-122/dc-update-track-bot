@@ -71,8 +71,25 @@ class AgentService:
         acquired = False
         deadline = time.monotonic() + self.settings.total_timeout
         try:
-            await self._acquire(context.user_id, deadline)
-            acquired = True
+            try:
+                await self._acquire(context.user_id, deadline)
+                acquired = True
+            except AgentError as exc:
+                target = (
+                    AgentState.TIMEOUT
+                    if exc.code == "agent_timeout"
+                    else AgentState.FAILED
+                )
+                return self._result(
+                    AgentState.PREPARING,
+                    target,
+                    usage=Usage(),
+                    rounds=0,
+                    calls=0,
+                    records=[],
+                    error_code=exc.code,
+                    message=exc.message,
+                )
             return await self._run_inner(request, context, deadline)
         except asyncio.CancelledError:
             # 取消必须继续传播；只记录终止观测，不返回伪造的结果。
@@ -120,7 +137,8 @@ class AgentService:
                         "单用户 Agent 并发已满", code="agent_user_limit"
                     )
                 self._users[user_id] = current + 1
-        except Exception:
+        except BaseException:
+            # 取消或任何异常都必须归还已取得的全局配额。
             self._global.release()
             raise
 
@@ -174,9 +192,6 @@ class AgentService:
             )
             for item in definitions
         )
-        messages = list(request.messages)
-        # 初始上下文中的图片同样占用单 Agent 预算。
-        image_base_bytes = _initial_image_bytes(request.messages)
         usage = Usage()
         usage_started = False
         records: list[ToolResultRecord] = []
@@ -186,6 +201,56 @@ class AgentService:
         max_rounds = min(request.max_rounds, self.settings.max_tool_rounds)
         max_calls = min(request.max_calls, self.settings.max_tool_calls)
         state = AgentState.PREPARING
+        image_limit = self._image_budget()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return self._result(
+                state,
+                AgentState.TIMEOUT,
+                usage=usage,
+                rounds=0,
+                calls=0,
+                records=records,
+                error_code="agent_timeout",
+            )
+        try:
+            async with asyncio.timeout(remaining):
+                resolved, image_base_bytes = await self._resolve_initial_images(
+                    request.messages, image_limit
+                )
+        except TimeoutError:
+            return self._result(
+                state,
+                AgentState.TIMEOUT,
+                usage=usage,
+                rounds=0,
+                calls=0,
+                records=records,
+                error_code="agent_timeout",
+            )
+        except LLMError as exc:
+            return self._result(
+                state,
+                AgentState.FAILED,
+                usage=usage,
+                rounds=0,
+                calls=0,
+                records=records,
+                error_code=exc.category,
+                message=exc.message,
+            )
+        if image_base_bytes > image_limit:
+            return self._result(
+                state,
+                AgentState.FAILED,
+                usage=usage,
+                rounds=0,
+                calls=0,
+                records=records,
+                error_code="media_budget",
+                message="初始上下文图片超过上限",
+            )
+        messages = list(resolved)
         state = _advance(state, AgentState.REQUESTING)
 
         for round_index in range(1, max_rounds + 1):
@@ -506,6 +571,57 @@ class AgentService:
             message=message,
         )
 
+    async def _resolve_initial_images(
+        self, messages: tuple[Message, ...], limit: int
+    ) -> tuple[tuple[Message, ...], int]:
+        """解析初始上下文中的 URL 图片，并返回实际字节数。"""
+
+        media = getattr(self.llm, "media", None)
+        if media is None:
+            return messages, _initial_image_bytes(messages)
+        total = 0
+
+        async def resolve(image: ImagePart) -> ImagePart:
+            nonlocal total
+            if image.url and image.data is None:
+                blob = await media.fetch(image.url)
+                total += len(blob.data)
+                if total > limit:
+                    raise LLMError(
+                        "初始上下文图片超过上限", category="media"
+                    )
+                return ImagePart(
+                    data=blob.data, mime_type=blob.mime_type
+                )
+            total += len(image.data or b"")
+            return image
+
+        resolved: list[Message] = []
+        for message in messages:
+            parts: list[Any] = []
+            for part in message.parts:
+                if isinstance(part, ImagePart):
+                    parts.append(await resolve(part))
+                elif isinstance(part, ToolResultPart):
+                    images = tuple(
+                        [await resolve(image) for image in part.result.images]
+                    )
+                    parts.append(
+                        ToolResultPart(
+                            replace(part.result, images=images)
+                        )
+                    )
+                else:
+                    parts.append(part)
+            resolved.append(
+                Message(
+                    role=message.role,
+                    parts=tuple(parts),
+                    native=message.native,
+                )
+            )
+        return tuple(resolved), total
+
     async def _execute_tool(self, call: ToolCall, context: ToolContext, snapshot: ToolSnapshot, deadline: float) -> ToolResultRecord:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -529,6 +645,11 @@ class AgentService:
                 return _not_started_record(call)
             return _deadline_record(call, self._tool_is_read_only(call.name))
 
+    def _image_budget(self) -> int:
+        media = getattr(self.llm, "media", None)
+        settings = getattr(media, "settings", None)
+        return int(getattr(settings, "max_agent_bytes", 32 * 1024 * 1024))
+
     def _admit_batch_images(
         self,
         existing: list[ToolResultRecord],
@@ -537,9 +658,7 @@ class AgentService:
     ) -> list[ToolResultRecord]:
         """在结果进入 Agent 前检查单 Agent 累计图片预算。"""
 
-        media = getattr(self.llm, "media", None)
-        settings = getattr(media, "settings", None)
-        limit = int(getattr(settings, "max_agent_bytes", 32 * 1024 * 1024))
+        limit = self._image_budget()
         used = base_bytes + sum(_image_bytes(record) for record in existing)
         admitted: list[ToolResultRecord] = []
         for record in batch:
@@ -609,15 +728,42 @@ class AgentService:
         concurrency = max(1, self.tools.settings.agent_concurrency)
         semaphore = asyncio.Semaphore(concurrency)
 
-        async def one(call: ToolCall) -> ToolResultRecord:
+        async def one(
+            index: int, call: ToolCall
+        ) -> tuple[int, ToolResultRecord]:
             async with semaphore:
-                return await self._execute_tool(
+                record = await self._execute_tool(
                     call, context, snapshot, deadline
                 )
+            return index, record
 
-        results = list(await asyncio.gather(*(one(call) for call in calls)))
-        # 并发批次无法在 gather 返回前逐条准入；统一在结果集合形成时检查。
-        return self._admit_batch_images(existing, results, base_bytes)
+        tasks = [
+            asyncio.create_task(one(index, call))
+            for index, call in enumerate(calls)
+        ]
+        results: list[ToolResultRecord | None] = [None] * len(calls)
+        admitted = list(existing)
+        pending = set(tasks)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    index, record = task.result()
+                    # 并发结果完成时立即准入，避免整批结果同时驻留。
+                    record = self._admit_batch_images(
+                        admitted, [record], base_bytes
+                    )[0]
+                    admitted.append(record)
+                    results[index] = record
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return [record for record in results if record is not None]
 
     async def _complete(
         self,

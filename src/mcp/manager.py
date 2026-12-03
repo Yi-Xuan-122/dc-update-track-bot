@@ -236,7 +236,9 @@ class MCPManager:
         async with runtime.semaphore:
             # 等待 Server 并发配额期间可能发生重连、工具发现更新或
             # 状态变化；获得执行权后必须重新确认当前会话与工具身份。
-            session = _ready_session(runtime, tool_name, expected_version)
+            initial_session = _ready_session(
+                runtime, tool_name, expected_version
+            )
             # 调用者授权必须在获得该 Server 执行配额后复核；等待配额
             # 期间权限可能被撤销，进入 Manager 之前的检查不再充分。
             if authorize is not None:
@@ -248,10 +250,14 @@ class MCPManager:
                         "调用者权限已失效", permanent=True, denied=True
                     )
                 # 授权复核可能等待 Discord API。返回后重新检查 READY、
-                # 工具版本与 Session，避免旧快照被分发到新连接代际。
+                # 工具版本与 Session，且单次调用不得跨越连接代际。
                 session = _ready_session(
                     runtime, tool_name, expected_version
                 )
+                if session is not initial_session:
+                    raise MCPClientError("MCP 连接已切换", retryable=True)
+            else:
+                session = initial_session
             # 从这里开始请求可能已经离开进程，副作用结果不再可确定。
             if on_dispatch is not None:
                 on_dispatch()

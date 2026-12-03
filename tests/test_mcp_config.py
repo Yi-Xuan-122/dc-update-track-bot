@@ -265,3 +265,19 @@ async def test_mcp_rechecks_identity_after_authorization() -> None:
             "s", "x", {}, expected_version="v1", authorize=authorize_version
         )
     assert version_error.value.permanent is True
+
+    runtime.state = MCPServerState.READY
+    runtime.tools = (spec,)
+    initial = FakeSession()
+    replacement = FakeSession()
+    runtime.session = initial
+
+    async def authorize_session() -> bool:
+        runtime.session = replacement
+        return True
+
+    with pytest.raises(MCPClientError) as session_error:
+        await manager.call(
+            "s", "x", {}, expected_version="v1", authorize=authorize_session
+        )
+    assert session_error.value.retryable is True

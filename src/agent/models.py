@@ -37,7 +37,12 @@ TERMINAL_STATES = frozenset(
 
 TRANSITIONS: dict[AgentState, frozenset[AgentState]] = {
     AgentState.PREPARING: frozenset(
-        {AgentState.REQUESTING, AgentState.FAILED, AgentState.CANCELLED}
+        {
+            AgentState.REQUESTING,
+            AgentState.FAILED,
+            AgentState.CANCELLED,
+            AgentState.TIMEOUT,
+        }
     ),
     AgentState.REQUESTING: frozenset(
         {
