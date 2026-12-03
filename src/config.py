@@ -125,6 +125,7 @@ class LotterySettings:
     preview_ttl: float = 3600.0
     draw_attempts: int = 5
     draw_concurrency: int = 2
+    draw_timeout: float = 120.0
     delivery_attempts: int = 5
     delivery_concurrency: int = 8
     delivery_send_timeout: float = 60.0
@@ -316,6 +317,7 @@ _L3_KEYS = frozenset(
         "LOTTERY_PREVIEW_TTL",
         "LOTTERY_DRAW_ATTEMPTS",
         "LOTTERY_DRAW_CONCURRENCY",
+        "LOTTERY_DRAW_TIMEOUT",
         "LOTTERY_DELIVERY_ATTEMPTS",
         "LOTTERY_DELIVERY_CONCURRENCY",
         "LOTTERY_DELIVERY_SEND_TIMEOUT",
@@ -352,6 +354,7 @@ _KNOWN_KEYS = frozenset(
         "LOTTERY_SETUP", "LOTTERY_DEFAULT_ROLE_ID",
         "LOTTERY_PREVIEW_LIMIT", "LOTTERY_PREVIEW_TTL",
         "LOTTERY_DRAW_ATTEMPTS", "LOTTERY_DRAW_CONCURRENCY",
+        "LOTTERY_DRAW_TIMEOUT",
         "LOTTERY_DELIVERY_ATTEMPTS", "LOTTERY_DELIVERY_CONCURRENCY",
         "LOTTERY_DELIVERY_SEND_TIMEOUT", "LOTTERY_RETRY_INITIAL",
         "LOTTERY_RETRY_MAX", "LOTTERY_QUERY_BATCH", "LOTTERY_IDLE_INTERVAL",
@@ -723,6 +726,13 @@ def _build_lottery(raw: Mapping[str, str]) -> LotterySettings:
         1,
         16,
     )
+    draw_timeout = _parse_float(
+        _get(raw, "LOTTERY_DRAW_TIMEOUT"),
+        "LOTTERY_DRAW_TIMEOUT",
+        120.0,
+        10.0,
+        3600.0,
+    )
     delivery_attempts = _parse_int(
         _get(raw, "LOTTERY_DELIVERY_ATTEMPTS"),
         "LOTTERY_DELIVERY_ATTEMPTS",
@@ -769,6 +779,7 @@ def _build_lottery(raw: Mapping[str, str]) -> LotterySettings:
         preview_ttl=preview_ttl,
         draw_attempts=draw_attempts,
         draw_concurrency=draw_concurrency,
+        draw_timeout=draw_timeout,
         delivery_attempts=delivery_attempts,
         delivery_concurrency=delivery_concurrency,
         delivery_send_timeout=delivery_send_timeout,

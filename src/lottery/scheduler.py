@@ -35,6 +35,7 @@ class LotteryScheduler:
         self._stopping = False
         self._clock = clock or (lambda: datetime.datetime.now(UTC_PLUS_8))
         self._batch_failed = False
+        self._failure_delay = 5.0
 
     def start(self) -> None:
         if self.task is None or self.task.done():
@@ -65,27 +66,24 @@ class LotteryScheduler:
     async def _run(self) -> None:
         await self.bot.wait_until_ready()
         try:
-            recovered = await self.service.repository.recover_stale_sending(
-                self.now(), STALE_SENDING_SECONDS
-            )
-            if recovered:
-                log.warning(
-                    "Lottery 重启时发现中断的交付发送 count=%s",
-                    recovered,
-                    extra={"event": "lottery_delivery_recovered_unknown"},
-                )
+            # 单 Scheduler 部署下，启动时仍处于 SENDING 的记录必然来自
+            # 上一进程，无需等待过期阈值即可隔离。
+            await self._recover_interrupted_sending(0.0)
         except Exception:
             log.exception(
                 "Lottery 交付恢复检查失败",
                 extra={"event": "lottery_recovery_failed"},
             )
         while not self.bot.is_closed() and not self._stopping:
+            # 先清除唤醒事件再扫描；扫描期间产生的唤醒不会被随后清除。
+            self._wake_event.clear()
             wait_seconds = float(self.service.settings.idle_interval)
             try:
                 worked = await self.run_once()
                 wait_seconds = await self._next_wait(worked)
                 if not self._batch_failed:
                     self._record_success()
+                self._failure_delay = 5.0
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -94,9 +92,9 @@ class LotteryScheduler:
                     extra={"event": "lottery_scheduler_failed"},
                 )
                 self._record_failure("scheduler_failed")
-                wait_seconds = 5.0
+                wait_seconds = self._failure_delay
+                self._failure_delay = min(self._failure_delay * 2, 60.0)
             try:
-                self._wake_event.clear()
                 await asyncio.wait_for(
                     self._wake_event.wait(), timeout=max(0.5, wait_seconds)
                 )
@@ -105,12 +103,26 @@ class LotteryScheduler:
             except asyncio.CancelledError:
                 raise
 
+    async def _recover_interrupted_sending(self, stale_seconds: float) -> int:
+        recovered = await self.service.repository.recover_stale_sending(
+            self.now(), stale_seconds
+        )
+        if recovered:
+            log.warning(
+                "Lottery 中断的交付发送已隔离为 UNKNOWN count=%s",
+                recovered,
+                extra={"event": "lottery_delivery_recovered_unknown"},
+            )
+        return recovered
+
     async def _next_wait(self, worked: bool) -> float:
         idle = float(self.service.settings.idle_interval)
         if worked:
             return 1.0
         try:
-            next_at = await self.service.repository.next_wake_at()
+            next_at = await self.service.repository.next_wake_at(
+                STALE_SENDING_SECONDS
+            )
         except Exception:
             log.exception(
                 "计算下次 Lottery 唤醒时间失败",
@@ -132,7 +144,16 @@ class LotteryScheduler:
         settings = self.service.settings
         batch = int(settings.query_batch)
         now = self.now()
-        worked = False
+        recovered = await repository.recover_stale_sending(
+            now, STALE_SENDING_SECONDS
+        )
+        if recovered:
+            log.warning(
+                "运行中发现中断的交付发送 count=%s",
+                recovered,
+                extra={"event": "lottery_delivery_recovered_unknown"},
+            )
+        worked = recovered > 0
 
         expired = await repository.list_expired_preview_ids(now, batch)
         for lottery_id, _creator_id in expired:
@@ -185,7 +206,7 @@ class LotteryScheduler:
                         )
                         self._record_failure("draw_failed")
                         return False
-                    return report is not None
+                    return report is not None and report.committed
 
             results = await asyncio.gather(*(_draw(item) for item in draw_ids))
             worked |= any(results)

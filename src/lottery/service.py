@@ -22,8 +22,16 @@ import discord
 import httpx
 
 from src.config import UTC_PLUS_8, get_config
-from src.llm import LLMRequest, LLMService, Message, Role, TextPart
+from src.llm import (
+    FinishReason,
+    LLMRequest,
+    LLMService,
+    Message,
+    Role,
+    TextPart,
+)
 from src.lottery.models import (
+    PUBLIC_LOTTERY_STATES,
     DeliverySpec,
     DeliveryTaskState,
     DeliveryType,
@@ -71,6 +79,9 @@ RANDOM_API_URL = (
 
 MAX_PRIZES = 100
 DELIVERY_CHUNK_LIMIT = 1800
+# Discord SelectOption 的 label/value 上限为 100；Embed field 上限为 1024。
+QUIZ_OPTION_MAX_LENGTH = 100
+QUIZ_QUESTION_MAX_LENGTH = 1000
 
 QUIZ_GENERATION_SYSTEM_PROMPT = (
     "你是一个只输出 JSON 的出题助手。"
@@ -167,6 +178,8 @@ def normalize_quiz_payload(data: Mapping[str, Any]) -> dict[str, Any]:
     question = str(data.get("question", "")).strip()
     if not question:
         raise LotteryConfigError("LLM 题目内容为空。")
+    if len(question) > QUIZ_QUESTION_MAX_LENGTH:
+        raise LotteryConfigError("LLM 题目内容超出 Discord 显示限制。")
     options_raw = data.get("options")
     if not isinstance(options_raw, list) or len(options_raw) != 4:
         raise LotteryConfigError("LLM 题目选项无效。")
@@ -177,6 +190,8 @@ def normalize_quiz_payload(data: Mapping[str, Any]) -> dict[str, Any]:
         cleaned = option.strip()
         if not cleaned:
             raise LotteryConfigError("LLM 题目选项无效。")
+        if len(cleaned) > QUIZ_OPTION_MAX_LENGTH:
+            raise LotteryConfigError("LLM 题目选项超出 Discord 组件限制。")
         options.append(cleaned)
     if len(set(options)) != 4:
         raise LotteryConfigError("LLM 题目选项存在重复。")
@@ -443,6 +458,13 @@ class LotteryService:
             for attempt in range(3):
                 try:
                     result = await llm.complete(request)
+                    if result.finish_reason not in {
+                        FinishReason.COMPLETED,
+                        FinishReason.STOP_SEQUENCE,
+                    }:
+                        raise LotteryConfigError(
+                            "LLM 未正常结束，拒绝使用不完整题目。"
+                        )
                     json_text = extract_json_object_text(result.text)
                     if not json_text:
                         raise LotteryConfigError("LLM 返回格式错误，无法解析题目。")
@@ -538,7 +560,11 @@ class LotteryService:
     ) -> None:
         validate_lottery_config(config)
         await self.repository.update_preview_config(
-            lottery_id, creator_id, config, prize_hosting_enabled
+            lottery_id,
+            creator_id,
+            config,
+            prize_hosting_enabled,
+            now=self.now(),
         )
 
     async def add_prizes(
@@ -546,7 +572,7 @@ class LotteryService:
     ) -> int:
         prize_texts = parse_prize_input(raw_text)
         return await self.repository.add_prizes(
-            lottery_id, creator_id, prize_texts
+            lottery_id, creator_id, prize_texts, now=self.now()
         )
 
     async def delete_prizes(
@@ -555,14 +581,14 @@ class LotteryService:
         prizes = await self.repository.list_prizes(lottery_id)
         prize_ids = select_prize_ids_by_text(prizes, raw_text)
         return await self.repository.delete_prizes(
-            lottery_id, creator_id, prize_ids
+            lottery_id, creator_id, prize_ids, now=self.now()
         )
 
     async def delete_prize(
         self, lottery_id: int, creator_id: int, prize_id: int
     ) -> int:
         return await self.repository.delete_prizes(
-            lottery_id, creator_id, [prize_id]
+            lottery_id, creator_id, [prize_id], now=self.now()
         )
 
     async def cancel_preview(
@@ -584,24 +610,14 @@ class LotteryService:
             LotteryLifecycle.ACTIVE,
         }:
             raise LotteryConflict("当前抽奖无法发布参与入口。")
-        prizes = await self.repository.list_prizes(lottery_id)
-        if not prizes:
-            raise LotteryConflict("请先添加至少一个奖品。")
-        if not has_sufficient_prize_count(len(prizes), event.winners_count):
-            raise LotteryConflict("奖品数量必须大于或等于中奖人数。")
         now = self.now()
-        draw_time = event.draw_time
-        if event.lifecycle is LotteryLifecycle.PREVIEW:
-            if event.draw_type is DrawTimeType.DURATION:
-                if not event.draw_duration_minutes:
-                    raise LotteryConflict("相对开奖时长配置缺失。")
-                draw_time = now + datetime.timedelta(
-                    minutes=int(event.draw_duration_minutes)
-                )
-            elif draw_time <= now:
-                raise LotteryConflict("固定开奖时间已早于当前时间。")
+        # 奖品数量、配置版本、预览有效期与开奖时间由 begin_publish
+        # 在同一事务内重新校验，事务外只做快速失败。
         intent = await self.repository.begin_publish(
-            lottery_id, creator_id, draw_time, now
+            lottery_id,
+            creator_id,
+            event.config_version,
+            now,
         )
         try:
             message_id = await asyncio.wait_for(
@@ -680,6 +696,7 @@ class LotteryService:
             now,
             guild.id,
             channel_id,
+            clock=self.now,
         )
         if decision is EntryDecision.ACCEPTED:
             message = (
@@ -710,8 +727,12 @@ class LotteryService:
         claimed = await self.repository.claim_draw(lottery_id, now, token)
         if not claimed:
             return None
-        event = await self._require_event(lottery_id)
+        event: LotteryEvent | None = None
+        deadline = asyncio.get_running_loop().time() + float(
+            getattr(settings, "draw_timeout", 120.0)
+        )
         try:
+            event = await self._require_event(lottery_id)
             inputs = await self.repository.load_draw_inputs(lottery_id)
             if not inputs.prizes:
                 raise LotteryConfigError("抽奖未配置奖品。")
@@ -723,12 +744,14 @@ class LotteryService:
                 if entry.answered_correct
             ]
             if not candidates:
+                specs = build_delivery_specs(inputs.event, (), inputs.prizes)
                 committed = await self.repository.commit_draw(
                     lottery_id,
                     token,
                     (),
                     DrawOutcome.NO_ELIGIBLE_ENTRIES,
                     "none",
+                    specs,
                     self.now(),
                 )
                 return DrawReport(
@@ -745,7 +768,7 @@ class LotteryService:
                 inputs.event.allow_repeat,
             )
             indices, fallback = await self._draw_indices(
-                sizes, inputs.event.random_mode
+                sizes, inputs.event.random_mode, deadline
             )
             winners = select_winners(
                 candidates,
@@ -754,12 +777,24 @@ class LotteryService:
                 indices,
             )
             assignments = plan_prize_assignments(winners, inputs.prizes)
+            winner_records = tuple(
+                WinnerRecord(
+                    user_id=item.winner_user_id,
+                    prize_id=item.prize_id,
+                    prize_text=item.prize_text,
+                )
+                for item in assignments
+            )
+            specs = build_delivery_specs(
+                inputs.event, winner_records, inputs.prizes
+            )
             committed = await self.repository.commit_draw(
                 lottery_id,
                 token,
                 assignments,
                 DrawOutcome.SUCCESS,
                 "pseudo" if fallback else inputs.event.random_mode.value,
+                specs,
                 self.now(),
             )
             return DrawReport(
@@ -772,38 +807,67 @@ class LotteryService:
             )
         except asyncio.CancelledError:
             raise
-        except LotteryConflict:
+        except LotteryConflict as exc:
+            await self._record_draw_failure(
+                lottery_id,
+                token,
+                event,
+                exc,
+                settings,
+                permanent=True,
+            )
             raise
         except Exception as exc:
-            permanent = isinstance(exc, LotteryConfigError)
-            attempts = event.retry_count + 1
-            delay = compute_retry_delay(
-                attempts,
-                float(settings.retry_initial),
-                float(settings.retry_max),
+            await self._record_draw_failure(
+                lottery_id,
+                token,
+                event,
+                exc,
+                settings,
+                permanent=isinstance(exc, LotteryConfigError),
             )
-            try:
-                await self.repository.fail_draw(
-                    lottery_id,
-                    token,
-                    "draw_failed",
-                    "draw",
-                    str(exc) or type(exc).__name__,
-                    permanent,
-                    self.now(),
-                    int(settings.draw_attempts),
-                    delay,
-                )
-            except Exception:
-                log.exception(
-                    "记录开奖失败状态时发生异常 lottery=%s",
-                    lottery_id,
-                    extra={"event": "lottery_draw_failure_record_failed"},
-                )
             raise
 
+    async def _record_draw_failure(
+        self,
+        lottery_id: int,
+        token: str,
+        event: LotteryEvent | None,
+        exc: BaseException,
+        settings: Any,
+        *,
+        permanent: bool,
+    ) -> None:
+        attempts = (event.retry_count + 1) if event is not None else 1
+        delay = compute_retry_delay(
+            attempts,
+            float(settings.retry_initial),
+            float(settings.retry_max),
+        )
+        try:
+            await self.repository.fail_draw(
+                lottery_id,
+                token,
+                "draw_failed",
+                "draw",
+                str(exc) or type(exc).__name__,
+                permanent,
+                self.now(),
+                int(settings.draw_attempts),
+                delay,
+            )
+        except Exception:
+            log.exception(
+                "记录开奖失败状态时发生异常 lottery=%s",
+                lottery_id,
+                extra={"event": "lottery_draw_failure_record_failed"},
+            )
+
     async def _draw_indices(
-        self, sizes: Sequence[int], mode: RandomMode
+        self,
+        sizes: Sequence[int],
+        mode: RandomMode,
+        deadline: float,
     ) -> tuple[list[int], bool]:
         indices: list[int] = []
         fallback = False
@@ -812,7 +876,7 @@ class LotteryService:
                 indices.append(0)
                 continue
             if mode is RandomMode.TRUE:
-                value = await self._true_random_index(size)
+                value = await self._true_random_index(size, deadline)
                 if value is None:
                     fallback = True
                     value = random.randrange(size)
@@ -821,10 +885,24 @@ class LotteryService:
             indices.append(value)
         return indices, fallback
 
-    async def _true_random_index(self, size: int) -> int | None:
+    async def _true_random_index(
+        self, size: int, deadline: float
+    ) -> int | None:
+        loop = asyncio.get_running_loop()
         for _ in range(5):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                log.warning(
+                    "真随机请求超出本次开奖预算，改用本地伪随机",
+                    extra={"event": "lottery_random_deadline_exceeded"},
+                )
+                return None
             try:
-                value = await self._random_source(1, size) - 1
+                value = await asyncio.wait_for(
+                    self._random_source(1, size),
+                    timeout=min(10.0, remaining),
+                )
+                value -= 1
                 if 0 <= value < size:
                     return value
                 log.warning(
@@ -844,15 +922,14 @@ class LotteryService:
         )
         return None
 
+
     # ------------------------------------------------------------------
     # 交付
     # ------------------------------------------------------------------
     async def start_delivery(self, lottery_id: int) -> bool:
         event = await self._require_event(lottery_id)
-        if event.lifecycle not in {
-            LotteryLifecycle.DRAWN,
-            LotteryLifecycle.DELIVERING,
-        }:
+        if event.lifecycle is not LotteryLifecycle.DRAWN:
+            # 交付计划已在开奖事务中提交，DELIVERING 无需重复初始化。
             return False
         winners = await self.repository.list_winners(lottery_id)
         prizes = await self.repository.list_prizes(lottery_id)
@@ -892,60 +969,133 @@ class LotteryService:
     async def _deliver_one(
         self, bot: Any, task: DeliveryTask, semaphore: asyncio.Semaphore
     ) -> None:
+        """执行一次交付，严格区分未发送、已发送和结果不确定。"""
+
         settings = self.settings
         async with semaphore:
             try:
                 content = await self._render_delivery(task)
+            except asyncio.CancelledError:
+                raise
+            except _PermanentDeliveryError as exc:
+                await self._persist_delivery(
+                    task,
+                    DeliveryTaskState.FAILED,
+                    error_code=exc.code,
+                    error_message=str(exc),
+                )
+                return
+            except Exception as exc:
+                # 渲染阶段没有外部副作用，可以安全重试。
+                await self._schedule_delivery_retry(task, exc, settings)
+                return
+            try:
                 message_id = await asyncio.wait_for(
                     self._send(bot, task, content),
                     timeout=float(settings.delivery_send_timeout),
                 )
-                await self.repository.finish_delivery(
-                    task.delivery_id,
-                    DeliveryTaskState.SENT,
-                    message_id=message_id,
-                    claim_token=task.claim_token,
-                    now=self.now(),
-                )
             except asyncio.CancelledError:
                 raise
             except _PermanentDeliveryError as exc:
-                await self.repository.finish_delivery(
-                    task.delivery_id,
+                await self._persist_delivery(
+                    task,
                     DeliveryTaskState.FAILED,
                     error_code=exc.code,
                     error_message=str(exc),
+                )
+                return
+            except _NotSentDeliveryError as exc:
+                # 明确在发送前失败，才允许自动重试。
+                await self._schedule_delivery_retry(task, exc, settings)
+                return
+            except (TimeoutError, _UnknownDeliveryOutcome) as exc:
+                await self._persist_delivery(
+                    task,
+                    DeliveryTaskState.UNKNOWN,
+                    error_code="send_outcome_unknown",
+                    error_message=str(exc) or type(exc).__name__,
+                )
+                return
+            except Exception as exc:
+                # 未知发送异常可能已经产生外部副作用，不得自动重发。
+                await self._persist_delivery(
+                    task,
+                    DeliveryTaskState.UNKNOWN,
+                    error_code="send_outcome_unknown",
+                    error_message=type(exc).__name__,
+                )
+                return
+            persisted = await self._persist_delivery(
+                task,
+                DeliveryTaskState.SENT,
+                message_id=message_id,
+            )
+            if not persisted:
+                log.error(
+                    "交付已发送但数据库确认失败，保留 SENDING 等待恢复 lottery=%s delivery=%s",
+                    task.lottery_id,
+                    task.delivery_id,
+                    extra={"event": "lottery_delivery_confirm_failed"},
+                )
+
+    async def _schedule_delivery_retry(
+        self,
+        task: DeliveryTask,
+        exc: BaseException,
+        settings: Any,
+    ) -> None:
+        if should_retry(task.attempts, int(settings.delivery_attempts)):
+            delay = compute_retry_delay(
+                task.attempts,
+                float(settings.retry_initial),
+                float(settings.retry_max),
+            )
+            await self._persist_delivery(
+                task,
+                DeliveryTaskState.RETRY_WAIT,
+                error_code="send_failed",
+                error_message=type(exc).__name__,
+                next_retry_at=self.now()
+                + datetime.timedelta(seconds=delay),
+            )
+            return
+        await self._persist_delivery(
+            task,
+            DeliveryTaskState.FAILED,
+            error_code="retry_exhausted",
+            error_message=type(exc).__name__,
+        )
+
+    async def _persist_delivery(
+        self,
+        task: DeliveryTask,
+        state: DeliveryTaskState,
+        **kwargs: Any,
+    ) -> bool:
+        """有界补写交付状态；失败时保留 SENDING，交由恢复流程隔离。"""
+
+        for attempt in range(2):
+            try:
+                return await self.repository.finish_delivery(
+                    task.delivery_id,
+                    state,
                     claim_token=task.claim_token,
                     now=self.now(),
+                    **kwargs,
                 )
-            except Exception as exc:
-                if should_retry(
-                    task.attempts, int(settings.delivery_attempts)
-                ):
-                    delay = compute_retry_delay(
-                        task.attempts,
-                        float(settings.retry_initial),
-                        float(settings.retry_max),
-                    )
-                    await self.repository.finish_delivery(
-                        task.delivery_id,
-                        DeliveryTaskState.RETRY_WAIT,
-                        error_code="send_failed",
-                        error_message=type(exc).__name__,
-                        next_retry_at=self.now()
-                        + datetime.timedelta(seconds=delay),
-                        claim_token=task.claim_token,
-                        now=self.now(),
-                    )
-                else:
-                    await self.repository.finish_delivery(
-                        task.delivery_id,
-                        DeliveryTaskState.FAILED,
-                        error_code="retry_exhausted",
-                        error_message=type(exc).__name__,
-                        claim_token=task.claim_token,
-                        now=self.now(),
-                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception(
+                    "写入交付状态失败 delivery=%s state=%s attempt=%s",
+                    task.delivery_id,
+                    state.value,
+                    attempt + 1,
+                    extra={"event": "lottery_delivery_state_write_failed"},
+                )
+                if attempt == 0:
+                    await asyncio.sleep(0.1)
+        return False
 
     async def _render_delivery(self, task: DeliveryTask) -> str:
         event = await self._require_event(task.lottery_id)
@@ -960,21 +1110,22 @@ class LotteryService:
 
     async def _send(self, bot: Any, task: DeliveryTask, content: str) -> int:
         try:
+            target: Any
             if task.delivery_type in {
                 DeliveryType.WINNER_DM,
                 DeliveryType.CREATOR_SUMMARY,
             }:
-                user = bot.get_user(task.target_id)
-                if user is None:
-                    user = await bot.fetch_user(task.target_id)
-                message = await user.send(content)
-                return int(message.id)
-            if task.delivery_type is DeliveryType.CHANNEL_ANNOUNCEMENT:
-                channel = bot.get_channel(task.target_id)
-                if channel is None:
-                    channel = await bot.fetch_channel(task.target_id)
-                message = await channel.send(content)
-                return int(message.id)
+                target = bot.get_user(task.target_id)
+                if target is None:
+                    target = await bot.fetch_user(task.target_id)
+            elif task.delivery_type is DeliveryType.CHANNEL_ANNOUNCEMENT:
+                target = bot.get_channel(task.target_id)
+                if target is None:
+                    target = await bot.fetch_channel(task.target_id)
+            else:
+                raise _PermanentDeliveryError("unknown_type", "未知交付类型")
+        except _PermanentDeliveryError:
+            raise
         except discord.NotFound as exc:
             raise _PermanentDeliveryError("not_found", "发送目标不存在") from exc
         except discord.Forbidden as exc:
@@ -984,8 +1135,34 @@ class LotteryService:
                 raise _PermanentDeliveryError(
                     "http_error", f"HTTP {exc.status}"
                 ) from exc
-            raise
-        raise _PermanentDeliveryError("unknown_type", "未知交付类型")
+            raise _NotSentDeliveryError(
+                "target_lookup_failed", f"HTTP {exc.status}"
+            ) from exc
+        except Exception as exc:
+            # 目标解析失败发生在发送之前，没有外部副作用。
+            raise _NotSentDeliveryError(
+                "target_lookup_failed", type(exc).__name__
+            ) from exc
+        try:
+            message = await target.send(content)
+            return int(message.id)
+        except discord.NotFound as exc:
+            raise _PermanentDeliveryError("not_found", "发送目标不存在") from exc
+        except discord.Forbidden as exc:
+            raise _PermanentDeliveryError("forbidden", "无权向目标发送") from exc
+        except discord.HTTPException as exc:
+            if exc.status in {400, 401, 403, 404}:
+                raise _PermanentDeliveryError(
+                    "http_error", f"HTTP {exc.status}"
+                ) from exc
+            raise _UnknownDeliveryOutcome(
+                "send_outcome_unknown", f"HTTP {exc.status}"
+            ) from exc
+        except Exception as exc:
+            raise _UnknownDeliveryOutcome(
+                "send_outcome_unknown", type(exc).__name__
+            ) from exc
+
 
 
 
@@ -993,10 +1170,18 @@ class LotteryService:
     # 查询
     # ------------------------------------------------------------------
     async def query(
-        self, lottery_id: int, requester_id: int, is_admin: bool
+        self,
+        lottery_id: int,
+        requester_id: int,
+        is_admin: bool,
+        *,
+        guild_id: int | None,
     ) -> LotteryQuery:
-        del requester_id, is_admin
+        """读取抽奖详情，先验证请求者的查询范围。"""
+
         event = await self._require_event(lottery_id)
+        if not self.can_view_event(event, requester_id, is_admin, guild_id):
+            raise LotteryNotFound("抽奖不存在或无权查询。")
         prizes = await self.repository.list_prizes(lottery_id)
         winners = await self.repository.list_winners(lottery_id)
         counts = await self.repository.delivery_counts(lottery_id)
@@ -1012,6 +1197,23 @@ class LotteryService:
             entry_count=entry_count,
             eligible_count=eligible_count,
         )
+
+    @staticmethod
+    def can_view_event(
+        event: LotteryEvent,
+        requester_id: int,
+        is_admin: bool,
+        guild_id: int | None,
+    ) -> bool:
+        """创建者、授权管理员与同服务器公开抽奖可查询。"""
+
+        if is_admin:
+            return True
+        if guild_id is None or event.guild_id != guild_id:
+            return False
+        if event.creator_id == requester_id:
+            return True
+        return event.lifecycle in PUBLIC_LOTTERY_STATES
 
     @staticmethod
     def visible_winners(
@@ -1038,11 +1240,26 @@ class LotteryService:
     async def list_lotteries(
         self,
         statuses: Sequence[LotteryLifecycle],
+        requester_id: int,
+        is_admin: bool,
+        *,
+        guild_id: int | None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[LotteryEvent, ...]:
+        if guild_id is None and not is_admin:
+            return ()
+        creator_id = None if is_admin else requester_id
+        public_statuses: Sequence[LotteryLifecycle] | None = (
+            None if is_admin else tuple(PUBLIC_LOTTERY_STATES)
+        )
         events = await self.repository.list_lotteries(
-            statuses, max(1, min(limit, 50)), max(0, offset)
+            statuses,
+            max(1, min(limit, 50)),
+            max(0, offset),
+            guild_id=guild_id,
+            creator_id=creator_id,
+            public_statuses=public_statuses,
         )
         return tuple(events)
 
@@ -1060,7 +1277,12 @@ class LotteryService:
 
 
     async def recover_error(
-        self, lottery_id: int, target: LotteryLifecycle, actor_id: int
+        self,
+        lottery_id: int,
+        target: LotteryLifecycle,
+        actor_id: int,
+        *,
+        confirmed: bool = False,
     ) -> LotteryLifecycle:
         event = await self._require_event(lottery_id)
         if event.lifecycle is not LotteryLifecycle.ERROR:
@@ -1070,21 +1292,32 @@ class LotteryService:
             LotteryLifecycle.DRAWING,
         }:
             raise LotteryConflict("只允许恢复到预览或开奖阶段。")
-        if await self.repository.count_winners(lottery_id):
-            raise LotteryConflict("已提交中奖结果不能恢复开奖阶段。")
         await self.repository.recover_error(
             lottery_id,
             target,
             actor_id,
             self.now(),
             "管理员显式恢复",
+            float(self.settings.preview_ttl),
+            confirmed,
         )
         return target
-
 
 
 class _PermanentDeliveryError(RuntimeError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class _NotSentDeliveryError(RuntimeError):
+    """可以确认外部副作用尚未发生的临时错误。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class _UnknownDeliveryOutcome(RuntimeError):
+    """请求可能已经到达 Discord，结果必须按 UNKNOWN 处理。"""
 

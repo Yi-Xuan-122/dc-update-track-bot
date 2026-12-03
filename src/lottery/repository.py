@@ -11,7 +11,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import aiomysql
 
@@ -36,6 +36,7 @@ from src.lottery.models import (
     decide_entry,
     delivery_key,
     is_entry_open,
+       storage_time_to_utc8,
 )
 
 log = logging.getLogger(__name__)
@@ -49,13 +50,59 @@ DRAW_DELIVERY_TYPES = (
 MAX_DRAW_ENTRIES = 100_000
 
 _EVENT_COLUMNS = (
+    # 事务读取与 DTO 共用的字段集合。任何事务依赖的字段都必须在此列出，
+    # 否则 DictCursor 只能取得默认值或 None。
     "lottery_id, guild_id, channel_id, creator_id, title, status, "
     "participation_mode, required_role_ids, min_join_days, winners_count, "
     "allow_repeat, random_mode, prize_hosting_enabled, draw_type, "
     "draw_duration_minutes, draw_time, preview_expires_at, question_payload, "
     "draw_outcome, delivery_status, actual_random_mode, state_version, "
-    "retry_count, error_code, error_stage, data_origin"
+    "config_version, retry_count, next_retry_at, error_code, error_stage, "
+    "error_message, published_at, draw_started_at, draw_committed_at, "
+    "finished_at, claim_token, claim_version, data_origin"
 )
+
+LEGACY_ORIGIN = "legacy"
+
+
+def row_is_legacy(row: Mapping[str, Any]) -> bool:
+    return str(row.get("data_origin") or "native") == LEGACY_ORIGIN
+
+
+def persist_event_time(
+    value: datetime.datetime | None, legacy: bool
+) -> datetime.datetime | None:
+    """按记录来源写入 event 时间列。
+
+    native 与调度时间统一写 UTC naive；legacy 记录仍写 UTC+8 naive，
+    直到真实旧库时区完成人工审计。读取时由 storage_time_to_utc8 解释。
+    """
+
+    if value is None:
+        return None
+    if not legacy:
+        return persist_time(value)
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(UTC_PLUS_8).replace(tzinfo=None)
+
+
+def stored_event_time(
+    row: Mapping[str, Any], column: str
+) -> datetime.datetime | None:
+    value = row.get(column)
+    if not isinstance(value, datetime.datetime):
+        return None
+    return storage_time_to_utc8(value, row_is_legacy(row))
+
+
+def schedule_time_sql(column: str) -> str:
+    """生成统一到 UTC 的调度比较表达式。"""
+
+    return (
+        f"(CASE WHEN data_origin = '{LEGACY_ORIGIN}' THEN "
+        f"DATE_SUB({column}, INTERVAL 8 HOUR) ELSE {column} END)"
+    )
 
 
 class LotteryConflict(LotteryConfigError):
@@ -312,11 +359,15 @@ class LotteryRepository:
         creator_id: int,
         config: LotteryConfig,
         prize_hosting_enabled: bool,
+        *,
+        now: datetime.datetime,
     ) -> None:
-        async with self.database.transaction() as cursor:
+        async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             self._require_lifecycle(row, LotteryLifecycle.PREVIEW, "只有预览状态可修改。")
+            self._require_preview_not_expired(row, now)
+            legacy = row_is_legacy(row)
             await cursor.execute(
                 """
                 UPDATE lottery_events
@@ -344,7 +395,7 @@ class LotteryRepository:
                     prize_hosting_enabled,
                     config.draw_type.value,
                     config.draw_duration_minutes,
-                    persist_time(config.draw_time),
+                    persist_event_time(config.draw_time, legacy),
                     lottery_id,
                 ),
             )
@@ -359,20 +410,27 @@ class LotteryRepository:
             )
 
     async def add_prizes(
-        self, lottery_id: int, creator_id: int, prize_texts: Sequence[str]
+        self,
+        lottery_id: int,
+        creator_id: int,
+        prize_texts: Sequence[str],
+        *,
+        now: datetime.datetime,
     ) -> int:
         if not prize_texts:
             raise LotteryConflict("没有需要添加的奖品。")
-        async with self.database.transaction() as cursor:
+        async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             self._require_lifecycle(row, LotteryLifecycle.PREVIEW, "只有预览状态可修改奖品。")
+            self._require_preview_not_expired(row, now)
             await cursor.execute(
-                "SELECT COUNT(*) FROM lottery_prizes WHERE lottery_id = %s",
+                "SELECT COUNT(*) AS prize_count FROM lottery_prizes "
+                "WHERE lottery_id = %s",
                 (lottery_id,),
             )
             count_row = await cursor.fetchone()
-            current = int(count_row[0]) if count_row else 0
+            current = int(count_row["prize_count"]) if count_row else 0
             if current + len(prize_texts) > 100:
                 raise LotteryConflict("单次抽奖奖品总数不能超过 100。")
             for prize_text in prize_texts:
@@ -393,14 +451,20 @@ class LotteryRepository:
         return len(prize_texts)
 
     async def delete_prizes(
-        self, lottery_id: int, creator_id: int, prize_ids: Sequence[int]
+        self,
+        lottery_id: int,
+        creator_id: int,
+        prize_ids: Sequence[int],
+        *,
+        now: datetime.datetime,
     ) -> int:
         if not prize_ids:
             raise LotteryConflict("没有需要删除的奖品。")
-        async with self.database.transaction() as cursor:
+        async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             self._require_lifecycle(row, LotteryLifecycle.PREVIEW, "只有预览状态可修改奖品。")
+            self._require_preview_not_expired(row, now)
             placeholders = ",".join(["%s"] * len(prize_ids))
             await cursor.execute(
                 f"DELETE FROM lottery_prizes WHERE lottery_id = %s "
@@ -423,7 +487,7 @@ class LotteryRepository:
     async def cancel_preview(
         self, lottery_id: int, creator_id: int, reason: str
     ) -> None:
-        async with self.database.transaction() as cursor:
+        async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             self._require_lifecycle(row, LotteryLifecycle.PREVIEW, "只有预览状态可关闭。")
@@ -446,11 +510,12 @@ class LotteryRepository:
         self, now: datetime.datetime, limit: int
     ) -> list[tuple[int, int]]:
         async with self.database.transaction() as cursor:
+            expression = schedule_time_sql("preview_expires_at")
             await cursor.execute(
-                """
+                f"""
                 SELECT lottery_id, creator_id FROM lottery_events
-                WHERE status = %s AND preview_expires_at <= %s
-                ORDER BY preview_expires_at LIMIT %s
+                WHERE status = %s AND {expression} <= %s
+                ORDER BY {expression} LIMIT %s
                 """,
                 (LotteryLifecycle.PREVIEW.value, persist_time(now), limit),
             )
@@ -460,17 +525,14 @@ class LotteryRepository:
     async def expire_preview(
         self, lottery_id: int, now: datetime.datetime
     ) -> bool:
-        async with self.database.transaction() as cursor:
+        async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._event_row(cursor, lottery_id, lock=True)
             if row is None:
                 return False
             if str(row["status"]) != LotteryLifecycle.PREVIEW.value:
                 return False
-            expires = row.get("preview_expires_at")
-            if not isinstance(expires, datetime.datetime):
-                return False
-            now_value = persist_time(now)
-            if now_value is None or expires > now_value:
+            expires = stored_event_time(row, "preview_expires_at")
+            if expires is None or expires > now:
                 return False
             creator_id = int(row["creator_id"])
             await self._set_lifecycle(
@@ -497,32 +559,50 @@ class LotteryRepository:
         self,
         lottery_id: int,
         creator_id: int,
-        draw_time: datetime.datetime,
+        expected_config_version: int | None,
         now: datetime.datetime,
     ) -> PublishIntent:
+        """在事务内重新校验发布条件并写入发布意图。
+
+        奖品数量、配置版本、预览有效期和开奖时间都以当前事务读取的
+        记录为准，避免使用事务外的陈旧快照。
+        """
+
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             current = LotteryLifecycle(str(row["status"]))
             if current not in {LotteryLifecycle.PREVIEW, LotteryLifecycle.ACTIVE}:
                 raise LotteryConflict("当前抽奖无法发布参与入口。")
+            config_version = int(row.get("config_version") or 1)
+            if (
+                expected_config_version is not None
+                and config_version != expected_config_version
+            ):
+                raise LotteryConflict("抽奖配置已变更，请重新确认后发布。")
             await cursor.execute(
-                """
-                SELECT COALESCE(MAX(part_index), -1) + 1
-                FROM lottery_deliveries
-                WHERE lottery_id = %s AND delivery_type = %s
-                """,
-                (lottery_id, DeliveryType.ENTRY_PUBLICATION.value),
+                "SELECT COUNT(*) AS prize_count FROM lottery_prizes "
+                "WHERE lottery_id = %s",
+                (lottery_id,),
             )
-            index_row = await cursor.fetchone()
-            entry_index = int(index_row[0]) if index_row else 0
-            key = delivery_key(
-                lottery_id,
-                DeliveryType.ENTRY_PUBLICATION,
-                target_id=int(row["channel_id"]),
-                part_index=entry_index,
-            )
+            prize_row = await cursor.fetchone()
+            prize_count = int(prize_row["prize_count"]) if prize_row else 0
+            if prize_count < int(row["winners_count"]):
+                raise LotteryConflict("奖品数量必须大于或等于中奖人数。")
             if current is LotteryLifecycle.PREVIEW:
+                expires = stored_event_time(row, "preview_expires_at")
+                if expires is None or expires <= now:
+                    raise LotteryConflict("预览已过期，请重新创建抽奖。")
+                draw_type = str(row.get("draw_type") or "fixed")
+                if draw_type == "duration":
+                    duration = row.get("draw_duration_minutes")
+                    if duration is None or int(duration) <= 0:
+                        raise LotteryConflict("相对开奖时长配置缺失。")
+                    draw_time = now + datetime.timedelta(minutes=int(duration))
+                else:
+                    draw_time = stored_event_time(row, "draw_time")
+                    if draw_time is None or draw_time <= now:
+                        raise LotteryConflict("固定开奖时间已早于当前时间。")
                 await self._set_lifecycle(
                     cursor,
                     lottery_id,
@@ -535,8 +615,32 @@ class LotteryRepository:
                 await cursor.execute(
                     "UPDATE lottery_events SET draw_time = %s, "
                     "published_at = %s WHERE lottery_id = %s",
-                    (persist_time(draw_time), persist_time(now), lottery_id),
+                    (
+                        persist_event_time(draw_time, row_is_legacy(row)),
+                        persist_time(now),
+                        lottery_id,
+                    ),
                 )
+            else:
+                draw_time = stored_event_time(row, "draw_time")
+                if draw_time is None or draw_time <= now:
+                    raise LotteryConflict("开奖时间已过，无法新增参与入口。")
+            await cursor.execute(
+                """
+                SELECT COALESCE(MAX(part_index), -1) + 1 AS next_index
+                FROM lottery_deliveries
+                WHERE lottery_id = %s AND delivery_type = %s
+                """,
+                (lottery_id, DeliveryType.ENTRY_PUBLICATION.value),
+            )
+            index_row = await cursor.fetchone()
+            entry_index = int(index_row["next_index"]) if index_row else 0
+            key = delivery_key(
+                lottery_id,
+                DeliveryType.ENTRY_PUBLICATION,
+                target_id=int(row["channel_id"]),
+                part_index=entry_index,
+            )
             await cursor.execute(
                 """
                 INSERT INTO lottery_deliveries (
@@ -555,7 +659,6 @@ class LotteryRepository:
                     DeliveryTaskState.PENDING.value,
                 ),
             )
-            config_version = int(row.get("config_version") or 1)
         return PublishIntent(
             lottery_id=lottery_id,
             previous=current,
@@ -717,6 +820,8 @@ class LotteryRepository:
         now: datetime.datetime,
         guild_id: int | None,
         channel_id: int | None,
+        *,
+        clock: Callable[[], datetime.datetime] | None = None,
     ) -> tuple[EntryDecision, EntryRecord | None]:
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
@@ -725,7 +830,10 @@ class LotteryRepository:
             if channel_id is not None and int(row["channel_id"]) != channel_id:
                 raise LotteryConflict("参与入口与抽奖频道不一致。")
             event = LotteryEvent.from_row(row)
-            if not is_entry_open(event.lifecycle, event.draw_time, now):
+            # 取得 event 行锁后重新读取当前时间，避免使用等待连接或锁之前
+            # 捕获的时间快照接受已过截止时间的参与。
+            locked_now = clock() if clock is not None else now
+            if not is_entry_open(event.lifecycle, event.draw_time, locked_now):
                 raise LotteryConflict("抽奖未在进行中或已截止。")
             try:
                 await cursor.execute(
@@ -844,8 +952,14 @@ class LotteryRepository:
         assignments: Sequence[PrizeAssignment],
         outcome: DrawOutcome,
         actual_random_mode: str,
+        specs: Sequence[DeliverySpec],
         now: datetime.datetime,
     ) -> bool:
+        """在同一事务提交中奖记录、交付计划与开奖结果。
+
+        交付阶段只处理这里已经写入的稳定计划，不再重新分配奖品。
+        """
+
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             current = LotteryLifecycle(str(row["status"]))
@@ -856,22 +970,28 @@ class LotteryRepository:
             if str(row.get("claim_token") or "") != token:
                 raise LotteryConflict("开奖执行权已失效。")
             await cursor.execute(
-                "SELECT COUNT(*) FROM lottery_winners WHERE lottery_id = %s",
+                "SELECT COUNT(*) AS winner_count FROM lottery_winners "
+                "WHERE lottery_id = %s",
                 (lottery_id,),
             )
             winner_row = await cursor.fetchone()
-            if winner_row and int(winner_row[0]) > 0:
+            if winner_row and int(winner_row["winner_count"]) > 0:
                 return False
+            prize_ids = [item.prize_id for item in assignments]
+            if len(set(prize_ids)) != len(prize_ids):
+                raise LotteryConflict("奖品分配存在重复实例。")
+            if outcome is DrawOutcome.SUCCESS and not assignments:
+                raise LotteryConflict("开奖成功但缺少中奖分配。")
             if assignments:
                 prize_ids = sorted({item.prize_id for item in assignments})
                 placeholders = ",".join(["%s"] * len(prize_ids))
                 await cursor.execute(
-                    f"SELECT COUNT(*) FROM lottery_prizes WHERE lottery_id = %s "
-                    f"AND prize_id IN ({placeholders})",
+                    f"SELECT COUNT(*) AS prize_count FROM lottery_prizes "
+                    f"WHERE lottery_id = %s AND prize_id IN ({placeholders})",
                     (lottery_id, *prize_ids),
                 )
                 prize_row = await cursor.fetchone()
-                if not prize_row or int(prize_row[0]) != len(prize_ids):
+                if not prize_row or int(prize_row["prize_count"]) != len(prize_ids):
                     raise LotteryConflict("奖品分配与抽奖记录不一致。")
                 for item in assignments:
                     await cursor.execute(
@@ -881,6 +1001,29 @@ class LotteryRepository:
                         """,
                         (lottery_id, item.winner_user_id, item.prize_id),
                     )
+            inserted = 0
+            for spec in specs:
+                await cursor.execute(
+                    """
+                    INSERT IGNORE INTO lottery_deliveries (
+                        lottery_id, delivery_type, dedupe_key, target_id,
+                        part_index, winner_id, prize_id, status, attempts
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0)
+                    """,
+                    (
+                        lottery_id,
+                        spec.delivery_type.value,
+                        spec.dedupe_key,
+                        spec.target_id,
+                        spec.part_index,
+                        spec.winner_id,
+                        spec.prize_id,
+                        DeliveryTaskState.PENDING.value,
+                    ),
+                )
+                inserted += int(cursor.rowcount or 0)
+            if inserted != len(specs):
+                raise LotteryConflict("交付计划与既有记录冲突。")
             await self._set_lifecycle(
                 cursor,
                 lottery_id,
@@ -889,19 +1032,23 @@ class LotteryRepository:
                 "draw_committed",
                 f"开奖结果已提交 outcome={outcome.value}",
             )
+            delivery_status = (
+                DeliveryStatus.PROCESSING if specs else DeliveryStatus.NOT_APPLICABLE
+            )
             await cursor.execute(
                 """
                 UPDATE lottery_events
                 SET draw_outcome = %s, actual_random_mode = %s,
-                    draw_committed_at = %s, claim_token = NULL,
-                    next_retry_at = NULL, error_code = NULL,
-                    error_stage = NULL, error_message = NULL
+                    draw_committed_at = %s, delivery_status = %s,
+                    claim_token = NULL, next_retry_at = NULL,
+                    error_code = NULL, error_stage = NULL, error_message = NULL
                 WHERE lottery_id = %s
                 """,
                 (
                     outcome.value,
                     actual_random_mode,
                     persist_time(now),
+                    delivery_status.value,
                     lottery_id,
                 ),
             )
@@ -944,10 +1091,18 @@ class LotteryRepository:
                     UPDATE lottery_events
                     SET retry_count = %s, next_retry_at = NULL,
                         claim_token = NULL, error_code = %s,
-                        error_stage = %s, error_message = %s
+                        error_stage = %s, error_message = %s,
+                        draw_outcome = %s
                     WHERE lottery_id = %s
                     """,
-                    (attempts, error_code, error_stage, detail[:500], lottery_id),
+                    (
+                        attempts,
+                        error_code,
+                        error_stage,
+                        detail[:500],
+                        DrawOutcome.FAILED.value,
+                        lottery_id,
+                    ),
                 )
                 return False, attempts
             next_retry = persist_time(now)
@@ -987,11 +1142,12 @@ class LotteryRepository:
         if now_value is None:
             return []
         async with self.database.transaction() as cursor:
+            expression = schedule_time_sql("draw_time")
             await cursor.execute(
-                """
+                f"""
                 SELECT lottery_id FROM lottery_events
-                WHERE status = %s AND draw_time <= %s
-                ORDER BY draw_time LIMIT %s
+                WHERE status = %s AND {expression} <= %s
+                ORDER BY {expression} LIMIT %s
                 """,
                 (LotteryLifecycle.ACTIVE.value, now_value, limit),
             )
@@ -1005,12 +1161,13 @@ class LotteryRepository:
         if now_value is None:
             return []
         async with self.database.transaction() as cursor:
+            expression = schedule_time_sql("draw_time")
             await cursor.execute(
-                """
+                f"""
                 SELECT lottery_id FROM lottery_events
                 WHERE status = %s
                   AND (next_retry_at IS NULL OR next_retry_at <= %s)
-                ORDER BY COALESCE(next_retry_at, draw_started_at, draw_time)
+                ORDER BY COALESCE(next_retry_at, draw_started_at, {expression})
                 LIMIT %s
                 """,
                 (LotteryLifecycle.DRAWING.value, now_value, limit),
@@ -1026,10 +1183,13 @@ class LotteryRepository:
     async def begin_delivery(
         self, lottery_id: int, specs: Sequence[DeliverySpec]
     ) -> bool:
+        """开始已提交的交付计划；重复扫描不重复初始化。"""
+
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             current = LotteryLifecycle(str(row["status"]))
             if current is LotteryLifecycle.DRAWN:
+                await self._insert_delivery_specs(cursor, lottery_id, specs)
                 await self._set_lifecycle(
                     cursor,
                     lottery_id,
@@ -1038,33 +1198,32 @@ class LotteryRepository:
                     "delivery_started",
                     "开始执行交付计划",
                 )
-            elif current is not LotteryLifecycle.DELIVERING:
-                return False
-            for spec in specs:
                 await cursor.execute(
-                    """
-                    INSERT IGNORE INTO lottery_deliveries (
-                        lottery_id, delivery_type, dedupe_key, target_id,
-                        part_index, winner_id, prize_id, status, attempts
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0)
-                    """,
-                    (
-                        lottery_id,
-                        spec.delivery_type.value,
-                        spec.dedupe_key,
-                        spec.target_id,
-                        spec.part_index,
-                        spec.winner_id,
-                        spec.prize_id,
-                        DeliveryTaskState.PENDING.value,
-                    ),
+                    "UPDATE lottery_events SET delivery_status = %s "
+                    "WHERE lottery_id = %s",
+                    (DeliveryStatus.PROCESSING.value, lottery_id),
                 )
+                return True
+            if current is not LotteryLifecycle.DELIVERING:
+                return False
+            placeholders = ",".join(["%s"] * len(DRAW_DELIVERY_TYPES))
+            await cursor.execute(
+                f"SELECT COUNT(*) AS delivery_count FROM lottery_deliveries "
+                f"WHERE lottery_id = %s AND delivery_type IN ({placeholders})",
+                (lottery_id, *DRAW_DELIVERY_TYPES),
+            )
+            count_row = await cursor.fetchone()
+            existing = int(count_row["delivery_count"]) if count_row else 0
+            if existing > 0 or not specs:
+                return False
+            # 兼容旧库中已进入 DELIVERING 但尚无交付计划的历史记录。
+            await self._insert_delivery_specs(cursor, lottery_id, specs)
             await cursor.execute(
                 "UPDATE lottery_events SET delivery_status = %s "
                 "WHERE lottery_id = %s",
                 (DeliveryStatus.PROCESSING.value, lottery_id),
             )
-        return True
+            return True
 
     async def claim_deliveries(
         self, now: datetime.datetime, limit: int
@@ -1210,16 +1369,17 @@ class LotteryRepository:
             row = await self._event_row(cursor, lottery_id, lock=True)
             if row is None:
                 return aggregate
-            await cursor.execute(
-                "UPDATE lottery_events SET delivery_status = %s "
-                "WHERE lottery_id = %s",
-                (aggregate.value, lottery_id),
-            )
+            previous = str(row.get("delivery_status") or "")
+            if previous != aggregate.value:
+                await cursor.execute(
+                    "UPDATE lottery_events SET delivery_status = %s "
+                    "WHERE lottery_id = %s",
+                    (aggregate.value, lottery_id),
+                )
             current = LotteryLifecycle(str(row["status"]))
             terminal = aggregate not in {
                 DeliveryStatus.PENDING,
                 DeliveryStatus.PROCESSING,
-                DeliveryStatus.NOT_APPLICABLE,
             }
             if terminal and current is LotteryLifecycle.DELIVERING:
                 await self._set_lifecycle(
@@ -1256,7 +1416,7 @@ class LotteryRepository:
                 (
                     *DRAW_DELIVERY_TYPES,
                     DeliveryTaskState.PENDING.value,
- DeliveryTaskState.RETRY_WAIT.value,
+                    DeliveryTaskState.RETRY_WAIT.value,
                     now_value,
                     limit,
                 ),
@@ -1284,6 +1444,12 @@ class LotteryRepository:
     async def recover_stale_sending(
         self, now: datetime.datetime, stale_seconds: float
     ) -> int:
+        """把中断的 SENDING 隔离为 UNKNOWN，不自动重新发送。
+
+        stale_seconds=0 时处理全部既有 SENDING，适用于单 Scheduler
+        启动时清理上一进程遗留的发送认领。
+        """
+
         now_value = persist_time(now)
         if now_value is None:
             return 0
@@ -1293,9 +1459,10 @@ class LotteryRepository:
                 """
                 UPDATE lottery_deliveries
                 SET status = %s, error_code = 'send_outcome_unknown',
-                    error_message = '发送进程中断，结果需核实'
-                WHERE status = %s AND claimed_at IS NOT NULL
-                  AND claimed_at <= %s
+                    error_message = '发送进程中断，结果需核实',
+                    next_retry_at = NULL
+                WHERE status = %s
+                  AND (claimed_at IS NULL OR claimed_at <= %s)
                 """,
                 (
                     DeliveryTaskState.UNKNOWN.value,
@@ -1363,7 +1530,11 @@ class LotteryRepository:
         actor_id: int,
         now: datetime.datetime,
         reason: str,
+        preview_ttl_seconds: float,
+        confirmed: bool = False,
     ) -> None:
+        """按失败阶段和已持久化的业务证据执行人工恢复。"""
+
         if target not in {
             LotteryLifecycle.PREVIEW,
             LotteryLifecycle.DRAWING,
@@ -1373,13 +1544,85 @@ class LotteryRepository:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             if str(row["status"]) != LotteryLifecycle.ERROR.value:
                 raise LotteryConflict("只有 ERROR 状态可以恢复。")
+            stage = str(row.get("error_stage") or "")
+            outcome = str(row.get("draw_outcome") or DrawOutcome.PENDING.value)
+            committed_outcomes = {
+                DrawOutcome.SUCCESS.value,
+                DrawOutcome.NO_ELIGIBLE_ENTRIES.value,
+            }
+            draw_committed = (
+                row.get("draw_committed_at") is not None
+                or outcome in committed_outcomes
+            )
             await cursor.execute(
-                "SELECT COUNT(*) FROM lottery_winners WHERE lottery_id = %s",
+                "SELECT COUNT(*) AS winner_count FROM lottery_winners "
+                "WHERE lottery_id = %s",
                 (lottery_id,),
             )
-            count_row = await cursor.fetchone()
-            if count_row and int(count_row[0]) > 0:
-                raise LotteryConflict("已提交中奖结果不能恢复开奖阶段。")
+            winner_row = await cursor.fetchone()
+            winners = int(winner_row["winner_count"]) if winner_row else 0
+            placeholders = ",".join(["%s"] * len(DRAW_DELIVERY_TYPES))
+            await cursor.execute(
+                f"SELECT COUNT(*) AS delivery_count FROM lottery_deliveries "
+                f"WHERE lottery_id = %s AND delivery_type IN ({placeholders})",
+                (lottery_id, *DRAW_DELIVERY_TYPES),
+            )
+            delivery_row = await cursor.fetchone()
+            deliveries = (
+                int(delivery_row["delivery_count"]) if delivery_row else 0
+            )
+            has_result = draw_committed or winners > 0 or deliveries > 0
+            if target is LotteryLifecycle.DRAWING:
+                if stage != "draw":
+                    raise LotteryConflict(
+                        "当前失败阶段不允许恢复到开奖阶段，请人工核实。"
+                    )
+                if outcome == DrawOutcome.UNKNOWN.value:
+                    raise LotteryConflict("开奖结果不确定，不能自动重新开奖。")
+                if has_result:
+                    raise LotteryConflict("已存在开奖业务事实，不能重新开奖。")
+                await self._set_lifecycle(
+                    cursor,
+                    lottery_id,
+                    LotteryLifecycle.ERROR,
+                    target,
+                    "manual_recovered",
+                    reason,
+                    actor_id=actor_id,
+                )
+                await cursor.execute(
+                    """
+                    UPDATE lottery_events
+                    SET error_code = NULL, error_stage = NULL,
+                        error_message = NULL, claim_token = NULL,
+                        retry_count = 0, draw_outcome = %s,
+                        draw_started_at = NULL, draw_committed_at = NULL,
+                        finished_at = NULL, delivery_status = %s,
+                        next_retry_at = %s
+                    WHERE lottery_id = %s
+                    """,
+                    (
+                        DrawOutcome.PENDING.value,
+                        DeliveryStatus.NOT_APPLICABLE.value,
+                        persist_time(now),
+                        lottery_id,
+                    ),
+                )
+                await cursor.execute(
+                    "DELETE FROM lottery_preview_queue WHERE lottery_id = %s",
+                    (lottery_id,),
+                )
+                return
+            if stage != "publish":
+                raise LotteryConflict(
+                    "当前失败阶段不允许恢复到预览阶段，请人工核实。"
+                )
+            if has_result:
+                raise LotteryConflict("已存在业务结果，不能恢复为预览。")
+            if not confirmed:
+                raise LotteryConflict(
+                    "发布结果可能已产生外部副作用，必须确认已完成核实后才能恢复。"
+                )
             await self._set_lifecycle(
                 cursor,
                 lottery_id,
@@ -1389,17 +1632,33 @@ class LotteryRepository:
                 reason,
                 actor_id=actor_id,
             )
-            published_at = (
-                persist_time(now)
-                if target is LotteryLifecycle.PREVIEW
-                else None
+            expires_at = now + datetime.timedelta(seconds=preview_ttl_seconds)
+            await cursor.execute(
+                """
+                UPDATE lottery_events
+                SET error_code = NULL, error_stage = NULL,
+                    error_message = NULL, claim_token = NULL,
+                    retry_count = 0, draw_outcome = %s,
+                    draw_started_at = NULL, draw_committed_at = NULL,
+                    finished_at = NULL, delivery_status = %s,
+                    published_at = NULL, next_retry_at = NULL,
+                    preview_expires_at = %s
+                WHERE lottery_id = %s
+                """,
+                (
+                    DrawOutcome.PENDING.value,
+                    DeliveryStatus.NOT_APPLICABLE.value,
+                    persist_event_time(expires_at, row_is_legacy(row)),
+                    lottery_id,
+                ),
             )
             await cursor.execute(
-                "UPDATE lottery_events SET error_code = NULL, "
-                "error_stage = NULL, error_message = NULL, "
-                "claim_token = NULL, next_retry_at = NULL, "
-                "published_at = %s WHERE lottery_id = %s",
-                (published_at, lottery_id),
+                """
+                INSERT INTO lottery_preview_queue (creator_id, lottery_id)
+                VALUES (%s, %s)
+                ON DUPLICATE KEY UPDATE lottery_id = %s
+                """,
+                (int(row["creator_id"]), lottery_id, lottery_id),
             )
 
     async def list_lotteries(
@@ -1407,18 +1666,49 @@ class LotteryRepository:
         statuses: Sequence[LotteryLifecycle],
         limit: int,
         offset: int = 0,
+        *,
+        guild_id: int | None = None,
+        creator_id: int | None = None,
+        public_statuses: Sequence[LotteryLifecycle] | None = None,
     ) -> list[LotteryEvent]:
+        """按查询范围读取抽奖列表。
+
+        非管理员同时传入 creator_id 与 public_statuses，由 SQL 限定为
+        自己创建的记录或公开状态，不先读取全部记录再过滤。
+        """
+
         if not statuses:
             return []
         placeholders = ",".join(["%s"] * len(statuses))
+        conditions = [f"status IN ({placeholders})"]
+        params: list[Any] = [item.value for item in statuses]
+        if guild_id is not None:
+            conditions.append("guild_id = %s")
+            params.append(guild_id)
+        if creator_id is not None and public_statuses:
+            public_placeholders = ",".join(["%s"] * len(public_statuses))
+            conditions.append(
+                f"(creator_id = %s OR status IN ({public_placeholders}))"
+            )
+            params.append(creator_id)
+            params.extend(item.value for item in public_statuses)
+        elif creator_id is not None:
+            conditions.append("creator_id = %s")
+            params.append(creator_id)
+        elif public_statuses:
+            public_placeholders = ",".join(["%s"] * len(public_statuses))
+            conditions.append(f"status IN ({public_placeholders})")
+            params.extend(item.value for item in public_statuses)
+        where_clause = " AND ".join(conditions)
+        params.extend([limit, offset])
         async with self.database.transaction(dict_cursor=True) as cursor:
             await cursor.execute(
                 f"""
                 SELECT {_EVENT_COLUMNS} FROM lottery_events
-                WHERE status IN ({placeholders})
+                WHERE {where_clause}
                 ORDER BY created_at DESC LIMIT %s OFFSET %s
                 """,
-                (*[item.value for item in statuses], limit, offset),
+                tuple(params),
             )
             rows = await cursor.fetchall()
         events: list[LotteryEvent] = []
@@ -1501,36 +1791,56 @@ class LotteryRepository:
             rows = await cursor.fetchall()
         return [int(row[0]) for row in rows]
 
-    async def next_wake_at(self) -> datetime.datetime | None:
+    async def next_wake_at(
+        self, stale_sending_seconds: float = 120.0
+    ) -> datetime.datetime | None:
         """返回下一个需要处理的持久化时间；无任务时为 None。"""
 
+        draw_expression = schedule_time_sql("draw_time")
+        preview_expression = schedule_time_sql("preview_expires_at")
         async with self.database.transaction() as cursor:
             await cursor.execute(
-                """
+                f"""
                 SELECT MIN(candidate) FROM (
-                    SELECT MIN(draw_time) AS candidate
+                    SELECT MIN({draw_expression}) AS candidate
                     FROM lottery_events
-                    WHERE status IN (%s, %s)
+                    WHERE status = %s
+                    UNION ALL
+                    SELECT MIN(UTC_TIMESTAMP())
+                    FROM lottery_events
+                    WHERE status = %s
                     UNION ALL
                     SELECT MIN(next_retry_at)
                     FROM lottery_events
                     WHERE status = %s AND next_retry_at IS NOT NULL
                     UNION ALL
-                    SELECT MIN(next_retry_at)
-                    FROM lottery_deliveries
-                    WHERE status IN (%s, %s) AND next_retry_at IS NOT NULL
+                    SELECT MIN(COALESCE(next_retry_at, draw_started_at, UTC_TIMESTAMP()))
+                    FROM lottery_events
+                    WHERE status = %s
                     UNION ALL
-                    SELECT MIN(preview_expires_at)
+                    SELECT MIN(COALESCE(next_retry_at, UTC_TIMESTAMP()))
+                    FROM lottery_deliveries
+                    WHERE status IN (%s, %s)
+                    UNION ALL
+                    SELECT MIN(DATE_ADD(claimed_at, INTERVAL %s SECOND))
+                    FROM lottery_deliveries
+                    WHERE status = %s
+                      AND claimed_at IS NOT NULL
+                    UNION ALL
+                    SELECT MIN({preview_expression})
                     FROM lottery_events
                     WHERE status = %s
                 ) AS candidates
                 """,
                 (
                     LotteryLifecycle.ACTIVE.value,
+                    LotteryLifecycle.DRAWN.value,
                     LotteryLifecycle.DRAWING.value,
                     LotteryLifecycle.DRAWING.value,
                     DeliveryTaskState.PENDING.value,
                     DeliveryTaskState.RETRY_WAIT.value,
+                    max(0, int(stale_sending_seconds)),
+                    DeliveryTaskState.SENDING.value,
                     LotteryLifecycle.PREVIEW.value,
                 ),
             )
@@ -1543,12 +1853,49 @@ class LotteryRepository:
     # ------------------------------------------------------------------
     # 内部辅助
     # ------------------------------------------------------------------
+    async def _insert_delivery_specs(
+        self,
+        cursor: Any,
+        lottery_id: int,
+        specs: Sequence[DeliverySpec],
+    ) -> int:
+        inserted = 0
+        for spec in specs:
+            await cursor.execute(
+                """
+                INSERT IGNORE INTO lottery_deliveries (
+                    lottery_id, delivery_type, dedupe_key, target_id,
+                    part_index, winner_id, prize_id, status, attempts
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0)
+                """,
+                (
+                    lottery_id,
+                    spec.delivery_type.value,
+                    spec.dedupe_key,
+                    spec.target_id,
+                    spec.part_index,
+                    spec.winner_id,
+                    spec.prize_id,
+                    DeliveryTaskState.PENDING.value,
+                ),
+            )
+            inserted += int(cursor.rowcount or 0)
+        return inserted
+
+    @staticmethod
+    def _require_preview_not_expired(
+        row: Mapping[str, Any], now: datetime.datetime
+    ) -> None:
+        expires = stored_event_time(row, "preview_expires_at")
+        if expires is None or expires <= now:
+            raise LotteryConflict("预览已过期，请重新创建抽奖。")
+
     async def _event_row(
         self, cursor: Any, lottery_id: int, lock: bool = False
     ) -> Mapping[str, Any] | None:
         sql = (
             f"SELECT {_EVENT_COLUMNS} FROM lottery_events "
- "WHERE lottery_id = %s"
+            "WHERE lottery_id = %s"
         )
         if lock:
             sql += " FOR UPDATE"

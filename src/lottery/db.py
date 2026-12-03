@@ -70,15 +70,17 @@ async def setup_lottery_tables(pool: aiomysql.Pool) -> None:
             await _create_base_tables(cursor)
             applied = await _migration_applied(cursor, LOTTERY_MIGRATION_KEY)
             await _ensure_event_columns(cursor)
-            if not applied:
-                await _mark_legacy_events(cursor)
-                await _migrate_legacy_events(cursor)
             await _ensure_event_indexes(cursor)
             await _ensure_prize_uniqueness(cursor)
             await _ensure_winner_uniqueness(cursor)
+            await _ensure_winner_prize_integrity(cursor)
+            # 迁移写入 lottery_state_history，必须先创建所有依赖表。
             await _create_history_table(cursor)
             await _create_deliveries_table(cursor)
             await _ensure_delivery_columns(cursor)
+            if not applied:
+                await _mark_legacy_events(cursor)
+                await _migrate_legacy_events(cursor)
             await cursor.execute(
                 "INSERT IGNORE INTO schema_migrations (migration_key) VALUES (%s)",
                 (LOTTERY_MIGRATION_KEY,),
@@ -178,8 +180,10 @@ async def _create_base_tables(cursor: Any) -> None:
             KEY idx_winner_user (lottery_id, user_id),
             FOREIGN KEY (lottery_id)
                 REFERENCES lottery_events(lottery_id) ON DELETE CASCADE,
-            FOREIGN KEY (prize_id)
-                REFERENCES lottery_prizes(prize_id) ON DELETE CASCADE
+            CONSTRAINT fk_winner_prize_lottery
+                FOREIGN KEY (lottery_id, prize_id)
+                REFERENCES lottery_prizes(lottery_id, prize_id)
+                ON DELETE CASCADE
         );
         """
     )
@@ -429,6 +433,61 @@ async def _ensure_winner_uniqueness(cursor: Any) -> None:
     )
 
 
+async def _ensure_winner_prize_integrity(cursor: Any) -> None:
+    """保证中奖记录的 prize_id 属于同一场抽奖。
+
+    先检查旧数据是否存在跨场次奖品引用；存在冲突时阻断升级，
+    不自动删除、修改或选择中奖者。
+    """
+
+    await cursor.execute(
+        """
+        SELECT w.lottery_id, w.prize_id
+        FROM lottery_winners w
+        LEFT JOIN lottery_prizes p
+          ON p.lottery_id = w.lottery_id AND p.prize_id = w.prize_id
+        WHERE p.prize_id IS NULL
+        LIMIT 20
+        """
+    )
+    conflicts = await cursor.fetchall()
+    if conflicts:
+        detail = ", ".join(
+            f"lottery={row[0]} prize={row[1]}" for row in conflicts
+        )
+        raise LotterySchemaError(
+            "lottery_winners 存在跨场次奖品引用，必须先人工审计: " + detail
+        )
+    if await _winner_prize_fk_exists(cursor):
+        return
+    await cursor.execute(
+        "ALTER TABLE lottery_winners "
+        "ADD CONSTRAINT fk_winner_prize_lottery "
+        "FOREIGN KEY (lottery_id, prize_id) "
+        "REFERENCES lottery_prizes (lottery_id, prize_id) "
+        "ON DELETE CASCADE"
+    )
+
+
+async def _winner_prize_fk_exists(cursor: Any) -> bool:
+    await cursor.execute(
+        """
+        SELECT COUNT(*) FROM (
+            SELECT CONSTRAINT_NAME
+            FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'lottery_winners'
+              AND REFERENCED_TABLE_NAME = 'lottery_prizes'
+              AND COLUMN_NAME IN ('lottery_id', 'prize_id')
+            GROUP BY CONSTRAINT_NAME
+            HAVING COUNT(DISTINCT COLUMN_NAME) = 2
+        ) AS composite_fk
+        """
+    )
+    row = await cursor.fetchone()
+    return bool(row and int(row[0]) > 0)
+
+
 async def _create_history_table(cursor: Any) -> None:
     await cursor.execute(
         """
@@ -517,6 +576,8 @@ def migration_steps() -> Sequence[str]:
         "extend_lottery_events",
         "ensure_lottery_indexes",
         "enforce_prize_uniqueness",
+        "enforce_winner_prize_ownership",
         "create_lottery_state_history",
         "create_lottery_deliveries",
+        "migrate_legacy_events",
     )

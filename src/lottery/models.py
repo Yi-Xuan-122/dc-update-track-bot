@@ -121,6 +121,17 @@ DELIVERY_ACTIVE_STATES = frozenset(
     }
 )
 
+# 普通用户可查询的公开抽奖状态。预览、发布中、异常与取消不属于公开结果。
+PUBLIC_LOTTERY_STATES = frozenset(
+    {
+        LotteryLifecycle.ACTIVE,
+        LotteryLifecycle.DRAWING,
+        LotteryLifecycle.DRAWN,
+        LotteryLifecycle.DELIVERING,
+        LotteryLifecycle.FINISHED,
+    }
+)
+
 # 开奖交付任务；ENTRY_PUBLICATION 不参与 DeliveryStatus 聚合。
 DRAW_DELIVERY_TYPES = frozenset(
     {
@@ -187,13 +198,23 @@ def _as_utc8(value: datetime.datetime) -> datetime.datetime:
     return value.astimezone(UTC_PLUS_8)
 
 
-def _storage_time(value: datetime.datetime, legacy: bool) -> datetime.datetime:
-    """native 存储为 UTC naive；legacy 存储为 UTC+8 naive。"""
+def storage_time_to_utc8(
+    value: datetime.datetime, legacy: bool
+) -> datetime.datetime:
+    """把数据库 naive 时间按来源语义解释为 UTC+8 时间。
+
+    native 记录按 UTC 存储，legacy 记录按 UTC+8 存储。该函数只负责
+    读取解释，不修改数据库中的既有值。
+    """
 
     if value.tzinfo is None:
         zone = UTC_PLUS_8 if legacy else datetime.timezone.utc
         return value.replace(tzinfo=zone).astimezone(UTC_PLUS_8)
     return value.astimezone(UTC_PLUS_8)
+
+
+def _storage_time(value: datetime.datetime, legacy: bool) -> datetime.datetime:
+    return storage_time_to_utc8(value, legacy)
 
 
 def _json_value(value: Any, default: Any) -> Any:
@@ -298,6 +319,7 @@ class LotteryEvent:
     delivery_status: DeliveryStatus = DeliveryStatus.NOT_APPLICABLE
     actual_random_mode: str | None = None
     state_version: int = 0
+    config_version: int = 1
     retry_count: int = 0
     error_code: str | None = None
     error_stage: str | None = None
@@ -353,6 +375,7 @@ class LotteryEvent:
             ),
             actual_random_mode=row.get("actual_random_mode"),
             state_version=int(row.get("state_version", 0) or 0),
+            config_version=int(row.get("config_version", 1) or 1),
             retry_count=int(row.get("retry_count", 0) or 0),
             error_code=row.get("error_code"),
             error_stage=row.get("error_stage"),

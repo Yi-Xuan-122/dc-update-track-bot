@@ -23,6 +23,7 @@ from src.lottery.models import (
     RandomMode,
     parse_draw_time,
     parse_role_ids,
+    split_lines,
 )
 from src.lottery.service import LotteryService
 from src.lottery.ui import (
@@ -84,7 +85,17 @@ def _is_admin(interaction: discord.Interaction) -> bool:
     return interaction.user.id in config.bot.admin_ids
 
 
-def build_query_embed(
+MAX_EMBED_TEXT_LENGTH = 5200
+
+
+def _embed_text_length(embed: discord.Embed) -> int:
+    total = len(embed.title or "") + len(embed.description or "")
+    for field in embed.fields:
+        total += len(field.name or "") + len(field.value or "")
+    return total
+
+
+def _build_query_base_embed(
     service: LotteryService,
     query: Any,
     requester_id: int,
@@ -130,13 +141,7 @@ def build_query_embed(
             inline=False,
         )
     visible = service.visible_winners(query, requester_id, is_admin)
-    if visible:
-        lines = [
-            f"<@{winner.user_id}> -> {winner.prize_text}"
-            for winner in visible[:20]
-        ]
-        embed.add_field(name="中奖结果", value="\n".join(lines), inline=False)
-    elif event.draw_outcome is DrawOutcome.NO_ELIGIBLE_ENTRIES:
+    if not visible and event.draw_outcome is DrawOutcome.NO_ELIGIBLE_ENTRIES:
         embed.add_field(
             name="中奖结果", value="没有符合条件的参与者。", inline=False
         )
@@ -148,6 +153,54 @@ def build_query_embed(
         ]
         embed.add_field(name="最近状态历史", value="\n".join(lines), inline=False)
     return embed
+
+
+def build_query_embeds(
+    service: LotteryService,
+    query: Any,
+    requester_id: int,
+    is_admin: bool,
+) -> list[discord.Embed]:
+    """按 Discord Embed 实际容量分片展示全部可见中奖结果。"""
+
+    event: LotteryEvent = query.event
+    title = event.title or "抽奖活动"
+    embeds = [
+        _build_query_base_embed(service, query, requester_id, is_admin)
+    ]
+    visible = service.visible_winners(query, requester_id, is_admin)
+    if not visible:
+        return embeds
+    lines = [
+        f"<@{winner.user_id}> -> {winner.prize_text}" for winner in visible
+    ]
+    chunks = split_lines(lines, 1000)
+    current = embeds[0]
+    current_length = _embed_text_length(current)
+    for index, chunk in enumerate(chunks, start=1):
+        name = (
+            "中奖结果"
+            if len(chunks) == 1
+            else f"中奖结果 ({index}/{len(chunks)})"
+        )
+        if current_length + len(name) + len(chunk) > MAX_EMBED_TEXT_LENGTH:
+            if len(embeds) >= 10:
+                current.add_field(
+                    name="中奖结果",
+                    value="结果过多，请缩小查询范围后重试。",
+                    inline=False,
+                )
+                break
+            current = discord.Embed(
+                title=f"抽奖查询 - {title} (续 {len(embeds) + 1})",
+                color=discord.Color.blue(),
+            )
+            embeds.append(current)
+            current_length = len(current.title or "")
+        current.add_field(name=name, value=chunk, inline=False)
+        current_length += len(name) + len(chunk)
+    return embeds
+
 
 
 @lottery_group.command(name="创建", description="创建一个抽奖活动")
@@ -324,8 +377,12 @@ async def query_lottery(
         return
     try:
         service = get_service(interaction.client)
+        is_admin = _is_admin(interaction)
         query = await service.query(
-            lottery_id_int, interaction.user.id, _is_admin(interaction)
+            lottery_id_int,
+            interaction.user.id,
+            is_admin,
+            guild_id=interaction.guild_id,
         )
     except LotteryConfigError as exc:
         await interaction.followup.send(f"❌ {exc}", ephemeral=True)
@@ -338,10 +395,27 @@ async def query_lottery(
         )
         await interaction.followup.send("❌ 查询失败，请稍后再试。", ephemeral=True)
         return
-    embed = build_query_embed(
-        service, query, interaction.user.id, _is_admin(interaction)
+    if not is_admin and query.event.creator_id != interaction.user.id:
+        guild = interaction.guild
+        channel = None
+        if guild is not None:
+            channel = guild.get_channel(query.event.channel_id)
+            if channel is None:
+                channel = guild.get_channel_or_thread(query.event.channel_id)
+        member = interaction.user
+        if (
+            channel is None
+            or not isinstance(member, discord.Member)
+            or not channel.permissions_for(member).view_channel
+        ):
+            await interaction.followup.send(
+                "❌ 抽奖不存在或无权查询。", ephemeral=True
+            )
+            return
+    embeds = build_query_embeds(
+        service, query, interaction.user.id, is_admin
     )
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embeds=embeds)
 
 
 @lottery_group.command(name="列表", description="分页查看抽奖列表")
@@ -366,7 +440,14 @@ async def list_lottery(
             return
     try:
         service = get_service(interaction.client)
-        events = await service.list_lotteries(statuses, limit, offset)
+        events = await service.list_lotteries(
+            statuses,
+            interaction.user.id,
+            _is_admin(interaction),
+            guild_id=interaction.guild_id,
+            limit=limit,
+            offset=offset,
+        )
     except Exception:
         log.exception(
             "查询抽奖列表失败",
@@ -397,13 +478,16 @@ RECOVERY_CHOICES = [
 
 @lottery_group.command(name="恢复", description="管理员恢复 ERROR 状态的抽奖")
 @app_commands.describe(
-    lottery_id="抽奖ID", target="恢复到预览或开奖阶段"
+    lottery_id="抽奖ID",
+    target="恢复到预览或开奖阶段",
+    confirmed="确认已完成外部核实（发布结果不确定时必须勾选）",
 )
 @app_commands.choices(target=RECOVERY_CHOICES)
 async def recover_lottery(
     interaction: discord.Interaction,
     lottery_id: str,
     target: str = LotteryLifecycle.PREVIEW.value,
+    confirmed: bool = False,
 ) -> None:
     await interaction.response.defer(ephemeral=True)
     if not _is_admin(interaction):
@@ -422,7 +506,10 @@ async def recover_lottery(
     try:
         service = get_service(interaction.client)
         recovered = await service.recover_error(
-            lottery_id_int, stage, interaction.user.id
+            lottery_id_int,
+            stage,
+            interaction.user.id,
+            confirmed=confirmed,
         )
     except LotteryConfigError as exc:
         await interaction.followup.send(f"❌ {exc}", ephemeral=True)

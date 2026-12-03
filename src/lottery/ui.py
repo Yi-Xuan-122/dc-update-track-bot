@@ -28,7 +28,12 @@ from src.lottery.models import (
     parse_role_ids,
     validate_lottery_config,
 )
-from src.lottery.service import LotteryService, shuffle_options
+from src.lottery.service import (
+    QUIZ_OPTION_MAX_LENGTH,
+    QUIZ_QUESTION_MAX_LENGTH,
+    LotteryService,
+    shuffle_options,
+)
 
 log = logging.getLogger(__name__)
 
@@ -239,6 +244,8 @@ class LotteryJoinButton(
                 options = payload.get("options")
                 if not isinstance(question, str) or not isinstance(options, list):
                     raise LotteryConfigError("题目配置缺失，请联系抽奖发起者。")
+                if len(question) > QUIZ_QUESTION_MAX_LENGTH:
+                    raise LotteryConfigError("题目内容超出显示限制，请联系抽奖发起者。")
                 view = QuizAnswerView(
                     self.lottery_id, question, [str(item) for item in options]
                 )
@@ -748,12 +755,14 @@ class LotteryEditModal(ui.Modal):
 class QuizAnswerSelect(ui.Select):
     def __init__(self, lottery_id: int, options: Sequence[str]) -> None:
         shuffled = shuffle_options(options)
+        if any(len(option) > QUIZ_OPTION_MAX_LENGTH for option in shuffled):
+            raise LotteryConfigError("题目选项超出组件限制，请联系抽奖发起者。")
         super().__init__(
             placeholder="选择你的答案",
             min_values=1,
             max_values=1,
             options=[
-                discord.SelectOption(label=option[:100], value=option)
+                discord.SelectOption(label=option, value=option)
                 for option in shuffled
             ],
         )
