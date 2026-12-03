@@ -1,0 +1,118 @@
+"""Agent 状态与请求/结果模型。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+from src.llm.types import FinishReason, Message, Usage
+
+
+class AgentState(str, Enum):
+    PREPARING = "PREPARING"
+    REQUESTING = "REQUESTING"
+    PROCESSING = "PROCESSING"
+    TOOL_VALIDATION = "TOOL_VALIDATION"
+    TOOL_EXECUTION = "TOOL_EXECUTION"
+    TOOL_RESULT = "TOOL_RESULT"
+    RESPONDING = "RESPONDING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    TIMEOUT = "TIMEOUT"
+    LIMIT_REACHED = "LIMIT_REACHED"
+
+
+TERMINAL_STATES = frozenset(
+    {
+        AgentState.COMPLETED,
+        AgentState.FAILED,
+        AgentState.CANCELLED,
+        AgentState.TIMEOUT,
+        AgentState.LIMIT_REACHED,
+    }
+)
+
+TRANSITIONS: dict[AgentState, frozenset[AgentState]] = {
+    AgentState.PREPARING: frozenset(
+        {AgentState.REQUESTING, AgentState.FAILED, AgentState.CANCELLED}
+    ),
+    AgentState.REQUESTING: frozenset(
+        {
+            AgentState.PROCESSING,
+            AgentState.FAILED,
+            AgentState.CANCELLED,
+            AgentState.TIMEOUT,
+            AgentState.LIMIT_REACHED,
+        }
+    ),
+    AgentState.PROCESSING: frozenset(
+        {
+            AgentState.REQUESTING,
+            AgentState.TOOL_VALIDATION,
+            AgentState.RESPONDING,
+            AgentState.FAILED,
+            AgentState.LIMIT_REACHED,
+        }
+    ),
+    AgentState.TOOL_VALIDATION: frozenset(
+        {
+            AgentState.TOOL_EXECUTION,
+            AgentState.TOOL_RESULT,
+            AgentState.REQUESTING,
+            AgentState.FAILED,
+        }
+    ),
+    AgentState.TOOL_EXECUTION: frozenset(
+        {
+            AgentState.TOOL_RESULT,
+            AgentState.FAILED,
+            AgentState.CANCELLED,
+            AgentState.TIMEOUT,
+        }
+    ),
+    AgentState.TOOL_RESULT: frozenset(
+        {AgentState.REQUESTING, AgentState.FAILED, AgentState.LIMIT_REACHED}
+    ),
+    AgentState.RESPONDING: frozenset(
+        {AgentState.COMPLETED, AgentState.FAILED}
+    ),
+}
+
+
+class AgentError(Exception):
+    def __init__(self, message: str, *, code: str = "agent_error") -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+@dataclass(frozen=True)
+class AgentRequest:
+    messages: tuple[Message, ...]
+    system: str | None = None
+    tool_mode: str = "disabled"
+    custom_prompt_1: str = ""
+    custom_prompt_2: str = ""
+    max_rounds: int = 16
+    max_calls: int = 64
+    stop_sequences: tuple[str, ...] = ()
+    stream: bool = False
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    state: AgentState
+    text: str = ""
+    usage: Usage = field(default_factory=Usage)
+    finish_reason: FinishReason = FinishReason.UNKNOWN
+    rounds: int = 0
+    tool_calls: int = 0
+    tool_results: tuple[Any, ...] = ()
+    error_code: str | None = None
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.state is AgentState.COMPLETED

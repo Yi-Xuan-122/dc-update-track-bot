@@ -4,7 +4,7 @@ import datetime
 import logging
 from typing import Any, Dict, List, Optional
 import discord
-from src import config
+from src.config import UTC_PLUS_8
 from src.lottery import db as lottery_db
 from src.lottery.models import LotteryStatus
 from src.lottery.service import draw_winners, has_sufficient_prize_count
@@ -16,11 +16,11 @@ def normalize_scheduler_time(value: Optional[datetime.datetime]) -> Optional[dat
     if value is None:
         return None
     if value.tzinfo is None:
-        return value.replace(tzinfo=config.UTC_PLUS_8)
-    return value.astimezone(config.UTC_PLUS_8)
+        return value.replace(tzinfo=UTC_PLUS_8)
+    return value.astimezone(UTC_PLUS_8)
 
 class LotteryScheduler:
-    def __init__(self, bot: discord.Client):
+    def __init__(self, bot: Any):
         self.bot = bot
         self.task: asyncio.Task | None = None
         self._wake_event = asyncio.Event()
@@ -31,6 +31,17 @@ class LotteryScheduler:
 
     def wake_up(self):
         self._wake_event.set()
+
+    async def stop(self) -> None:
+        task = self.task
+        self.task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return
 
     async def _resolve_channel(self, channel_id: int):
         channel = self.bot.get_channel(channel_id)
@@ -61,7 +72,7 @@ class LotteryScheduler:
                 continue
 
     async def _compute_next_wait(self) -> float:
-        now = datetime.datetime.now(config.UTC_PLUS_8)
+        now = datetime.datetime.now(UTC_PLUS_8)
         next_draw = normalize_scheduler_time(await lottery_db.get_next_draw_time(self.bot.db_pool))
         next_preview = normalize_scheduler_time(await lottery_db.get_next_preview_expire(self.bot.db_pool))
         candidates = [t for t in [next_draw, next_preview] if t]
@@ -74,7 +85,7 @@ class LotteryScheduler:
         return min(delta, 3600.0)
 
     async def _process_expired_previews(self):
-        now = datetime.datetime.now(config.UTC_PLUS_8)
+        now = datetime.datetime.now(UTC_PLUS_8)
         expired = await lottery_db.list_expired_previews(self.bot.db_pool, now)
         for lottery in expired:
             try:
@@ -84,7 +95,7 @@ class LotteryScheduler:
                 log.error("Failed to expire preview %s: %s", lottery["lottery_id"], exc)
 
     async def _process_due_draws(self):
-        now = datetime.datetime.now(config.UTC_PLUS_8)
+        now = datetime.datetime.now(UTC_PLUS_8)
         due = await lottery_db.list_due_draws(self.bot.db_pool, now)
         if due:
             log.info("检测到 %s 个到期开奖。", len(due))

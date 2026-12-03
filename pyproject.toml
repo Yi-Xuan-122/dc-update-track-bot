@@ -1,0 +1,61 @@
+[project]
+name = "dc-update-track-bot"
+version = "0.0.0"
+description = "Discord update track bot"
+requires-python = ">=3.11"
+dependencies = [
+    "discord.py>=2.6.4",
+    "python-dotenv>=1.0.0",
+    "aiomysql>=0.3.2",
+    "httpx>=0.28.1",
+    "psutil>=7.2.2",
+    "trafilatura>=2.0.0",
+    "mcp==2.3.0",
+    "jsonschema==4.26.0",
+    "Pillow>=11.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.17.6",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pip-audit>=2.7.0",
+    "vulture>=2.11",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["F", "E9"]
+
+[tool.pyright]
+include = [
+    "src/core",
+    "src/scheduler",
+    "src/llm",
+    "src/tools",
+    "src/agent",
+    "src/mcp",
+    "src/chat",
+    "src/lottery/**/*.py",
+    "src/summary/**/*.py",
+    "src/track/**/*.py",
+    "src/discord_output.py",
+    "src/config.py",
+    "src/config_reload.py",
+    "src/database.py",
+    "src/bot_app.py",
+    "main.py",
+    "tests",
+]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

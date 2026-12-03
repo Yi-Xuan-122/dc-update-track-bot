@@ -4,11 +4,34 @@ from discord import ui
 import aiomysql
 from src.track.db import check_and_create_user
 from src.config import get_utc8_now_str
-from typing import TYPE_CHECKING
-if TYPE_CHECKING:
-    from main import MyBot
+from typing import Any
 import logging
 log = logging.getLogger(__name__)
+
+
+def _custom_id(interaction: discord.Interaction) -> str | None:
+    data: Any = interaction.data
+    return data.get("custom_id") if isinstance(data, dict) else None
+
+
+def _first_embed(interaction: discord.Interaction) -> discord.Embed | None:
+    message = interaction.message
+    if message is None or not message.embeds:
+        return None
+    return message.embeds[0]
+
+
+def _channel_id(interaction: discord.Interaction) -> int | None:
+    channel = interaction.channel
+    return channel.id if channel is not None else None
+
+
+def _thread_and_guild(interaction: discord.Interaction) -> tuple[int | None, int]:
+    channel = interaction.channel
+    if channel is None:
+        return None, 0
+    guild = interaction.guild or getattr(channel, "guild", None)
+    return channel.id, guild.id if guild is not None else 0
 # --- 创建更新推流UI ---
 class SubscriptionView(ui.View):
     def __init__(self):
@@ -16,11 +39,12 @@ class SubscriptionView(ui.View):
 
     @ui.button(label="订阅发行版", style=discord.ButtonStyle.primary, custom_id="subscribe_release_button") # UI:订阅发行
     async def subscribe_release(self, interaction: discord.Interaction, button: ui.Button):
-        bot:"MyBot" = interaction.client
-        user = interaction.user
+        bot: Any = interaction.client
         user_id = interaction.user.id
-        thread_id = interaction.channel.id
-        guild_id = interaction.guild.id if interaction.guild else interaction.channel.guild.id
+        thread_id, guild_id = _thread_and_guild(interaction)
+        if thread_id is None:
+            await interaction.followup.send("❌ 无法获取当前频道。", ephemeral=True)
+            return
 
         new_status = None
         await interaction.response.defer()
@@ -59,11 +83,12 @@ class SubscriptionView(ui.View):
 
     @ui.button(label="订阅测试版", style=discord.ButtonStyle.secondary, custom_id="subscribe_test_button") # UI:订阅测试
     async def subscribe_test(self, interaction: discord.Interaction, button: ui.Button):
-        bot: "MyBot" = interaction.client
-        user = interaction.user
+        bot: Any = interaction.client
         user_id = interaction.user.id
-        thread_id = interaction.channel.id
-        guild_id = interaction.guild.id if interaction.guild else interaction.channel.guild.id
+        thread_id, guild_id = _thread_and_guild(interaction)
+        if thread_id is None:
+            await interaction.followup.send("❌ 无法获取当前频道。", ephemeral=True)
+            return
         new_status = None
         await interaction.response.defer()
         
@@ -100,14 +125,13 @@ class SubscriptionView(ui.View):
 
     @ui.button(label="关注作者", style=discord.ButtonStyle.success, custom_id="follow_author_button") # UI:关注作者
     async def follow_author(self, interaction: discord.Interaction, button: ui.Button):
-        bot: "MyBot" = interaction.client
-        user = interaction.user
+        bot: Any = interaction.client
         user_id = interaction.user.id
         await interaction.response.defer()
-        if not interaction.channel.owner_id:
+        if not interaction.channel or not getattr(interaction.channel, "owner_id", None):
             await interaction.followup.send("❌ 无法获取帖子作者信息，请确认帖子作者还在服务器中，或联系开发者", ephemeral=True)
             return
-        author_id = interaction.channel.owner_id 
+        author_id = getattr(interaction.channel, "owner_id", None)
         new_status = None
         await check_and_create_user(bot.db_pool,user_id) #因为有交互作者肯定在DB中，只考虑交互者的情况
 
@@ -318,7 +342,7 @@ class ManagementPaginatorView(ui.View):
             await interaction.followup.send(f"❌ SQL_Error: {err}\n数据库操作失败，请联系开发者", ephemeral=True)
 
     async def page_callback(self, interaction: discord.Interaction):
-        custom_id = interaction.data['custom_id']
+        custom_id = _custom_id(interaction)
         
         if custom_id == 'page_first':
             self.current_page = 0
@@ -560,7 +584,8 @@ class UpdatesPaginatorView(ui.View):
         await interaction.response.defer()
     
     async def initial_choice_callback(self, interaction: discord.Interaction):
-        self.current_view_state = 'threads' if interaction.data['custom_id'] == 'view_thread_updates' else 'authors'
+        custom_id = _custom_id(interaction)
+        self.current_view_state = 'threads' if custom_id == 'view_thread_updates' else 'authors'
         self.current_page = 0
         await self._update_and_respond(interaction)
         
@@ -570,7 +595,7 @@ class UpdatesPaginatorView(ui.View):
         await self._update_and_respond(interaction)
 
     async def page_callback(self, interaction: discord.Interaction):
-        custom_id = interaction.data['custom_id']
+        custom_id = _custom_id(interaction)
         if custom_id == 'page_first': self.current_page = 0
         elif custom_id == 'page_prev': self.current_page = max(0, self.current_page - 1)
         elif custom_id == 'page_next': self.current_page = min(self.total_pages, self.current_page + 1)
@@ -649,7 +674,7 @@ class UserPanel(ui.View):
         super().__init__(timeout=300)
 
     async def _show_management_panel(self, interaction: discord.Interaction, item_type: str):
-        bot: "MyBot" = interaction.client
+        bot: Any = interaction.client
         user = interaction.user
         await interaction.response.defer(ephemeral=True)
         total_items_count = 0
@@ -690,7 +715,7 @@ class UserPanel(ui.View):
 
     @ui.button(label="查看更新", style=discord.ButtonStyle.primary, emoji="📬")
     async def view_updates(self, interaction: discord.Interaction, button: ui.Button):
-        bot: "MyBot" = interaction.client
+        bot: Any = interaction.client
         user = interaction.user
         await interaction.response.defer(ephemeral=True)
 
@@ -731,6 +756,9 @@ class UserPanel(ui.View):
         paginator = UpdatesPaginatorView(bot, user.id, thread_updates_count, author_updates_count)
     
         embed = await paginator.create_embed()
+        if embed is None:
+            await interaction.followup.send("❌ 无法生成更新列表。", ephemeral=True)
+            return
         await interaction.followup.send(embed=embed, view=paginator, ephemeral=True)
 
     async def _get_update_counts(self, bot, user_id):
@@ -761,7 +789,7 @@ class UserPanel(ui.View):
 
     @ui.button(label="刷新", style=discord.ButtonStyle.success, emoji="🔄", row=1)
     async def refresh_panel(self, interaction: discord.Interaction, button: ui.Button):
-        bot: "MyBot" = interaction.client
+        bot: Any = interaction.client
         try:
             thread_count, author_count = await self._get_update_counts(bot, interaction.user.id)
             desc = bot.DM_PANEL_TEXT.replace("{{user}}", interaction.user.mention)\
@@ -790,13 +818,20 @@ class TrackNewThreadView(ui.View):
     
     @ui.button(label="是", style=discord.ButtonStyle.success, custom_id="track_thread_choice_yes") #选择是的话
     async def yes_button(self, interaction: discord.Interaction, button: ui.Button):
-        bot: "MyBot" = interaction.client
-        thread_channel: discord.Thread = interaction.channel
+        bot: Any = interaction.client
+        channel = interaction.channel
+        if not isinstance(channel, discord.Thread):
+            await interaction.response.send_message("❌ 当前频道不是帖子。", ephemeral=True)
+            return
+        thread_channel = channel
         thread_owner_id = thread_channel.owner_id
         thread_id = thread_channel.id
         guild_id = thread_channel.guild.id
 
-        original_embed = interaction.message.embeds[0]
+        original_embed = _first_embed(interaction)
+        if original_embed is None:
+            await interaction.response.send_message("❌ 原始消息不存在。", ephemeral=True)
+            return
         original_embed.description = "⚙️ 正在为您处理，请稍候..."
         original_embed.color = discord.Color.green()
         await interaction.response.edit_message(embed=original_embed, view=None)
@@ -827,7 +862,9 @@ class TrackNewThreadView(ui.View):
         except Exception as e:
             logging.error(f"数据库错误在track_thread_choice_yes :{e}")
 
-        original_embed = interaction.message.embeds[0]
+        original_embed = _first_embed(interaction)
+        if original_embed is None:
+            return
         original_embed.description = "✅ 操作成功:\n\n已经在下方为您创建订阅入口"
         original_embed.color = discord.Color.green()
         original_embed.set_footer(text=f"操作者: {interaction.user.mention} | At:{get_utc8_now_str()}")
@@ -838,7 +875,9 @@ class TrackNewThreadView(ui.View):
 
     @ui.button(label="否",style=discord.ButtonStyle.danger, custom_id="track_thread_choice_no")
     async def no_button(self, interaction: discord.Interaction, button: ui.Button):
-        original_embed = interaction.message.embeds[0]
+        original_embed = _first_embed(interaction)
+        if original_embed is None:
+            return
         original_embed.description = "✅ 操作成功：否\n\n本次将不为您创建更新推流。但您之后仍可使用 `/创建更新推流` 手动为您的帖子手动启用更新推流。"
         original_embed.color = discord.Color.greyple()
         original_embed.set_footer(text=f"操作者: {interaction.user.mention} | {get_utc8_now_str()}")
@@ -846,7 +885,7 @@ class TrackNewThreadView(ui.View):
 
     @ui.button(label="不再打扰我", style=discord.ButtonStyle.secondary, custom_id="track_thread_choice_never")
     async def never_button(self, interaction: discord.Interaction, button: ui.Button):
-        bot: "MyBot" = interaction.client
+        bot: Any = interaction.client
         user_id = interaction.user.id
         try:
             async with bot.db_pool.acquire() as conn:
@@ -864,7 +903,9 @@ class TrackNewThreadView(ui.View):
             return
 
         # 编辑原始消息，告知用户已选择，并移除按钮
-        original_embed = interaction.message.embeds[0]
+        original_embed = _first_embed(interaction)
+        if original_embed is None:
+            return
         original_embed.description = "🔴 操作成功:\n\n好的，以后在您发布的新帖子中将不再自动提醒您。但您仍然可以随时使用 `/创建更新推流` 指令来手动为您的帖子启用创建更新推流\n-# (使用指令后将取消您的不再提醒状态)"
         original_embed.color = discord.Color.dark_grey()
         original_embed.set_footer(text=f"操作者: {interaction.user.mention} | {get_utc8_now_str()}")
@@ -948,7 +989,10 @@ class PermissionManageView(discord.ui.View):
             self.select_menu.placeholder = f"已选中【UID：{display_uid}】"
         embed = self.create_embed()
         if use_followup:
-            await interaction.followup.edit_message(message_id=interaction.message.id, embed=embed, view=self)
+            message = interaction.message
+            if message is None:
+                return
+            await interaction.followup.edit_message(message_id=message.id, embed=embed, view=self)
         else:
             await interaction.response.edit_message(embed=embed, view=self)
 
@@ -1039,7 +1083,7 @@ class PermissionManageView(discord.ui.View):
                 await interaction.response.defer()
 
                 slot_to_remove_index = int(self.selected_slot_to_remove) - 1
-                new_permissions = [p for i, p in enumerate(self.current_permissions) if i != slot_to_remove_index and p is not None]
+                new_permissions: list[int | None] = [p for i, p in enumerate(self.current_permissions) if i != slot_to_remove_index and p is not None]
                 while len(new_permissions) < 4:
                     new_permissions.append(None)
                 try:

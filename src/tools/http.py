@@ -1,0 +1,93 @@
+"""模型动态 URL 的有界 HTTP 读取。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping
+from urllib.parse import urljoin
+
+import httpx
+
+from src.llm.media import validate_public_url
+from src.llm.pinned import PinnedTransport
+from src.llm.types import LLMError
+
+_REDIRECTS = {301, 302, 303, 307, 308}
+
+
+class FetchError(Exception):
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    data: bytes
+    final_url: str
+    content_type: str
+    charset: str
+
+
+async def fetch_limited(
+    url: str,
+    *,
+    max_bytes: int = 8 * 1024 * 1024,
+    timeout: float = 30.0,
+    headers: Mapping[str, str] | None = None,
+    max_redirects: int = 5,
+) -> FetchResult:
+    try:
+        validate_public_url(url)
+    except LLMError as exc:
+        raise FetchError(str(exc)) from exc
+    async with httpx.AsyncClient(
+        transport=PinnedTransport(),
+        timeout=httpx.Timeout(timeout),
+        follow_redirects=False,
+        trust_env=False,
+        http2=False,
+    ) as client:
+        current = url
+        for _ in range(max_redirects + 1):
+            try:
+                validate_public_url(current)
+            except LLMError as exc:
+                raise FetchError(str(exc)) from exc
+            try:
+                response = await client.get(current, headers=dict(headers or {}))
+            except httpx.HTTPError as exc:
+                raise FetchError(f"网络请求失败: {type(exc).__name__}") from exc
+            try:
+                if response.status_code in _REDIRECTS:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise FetchError("重定向缺少 Location")
+                    current = urljoin(current, location)
+                    continue
+                if response.status_code != 200:
+                    raise FetchError(
+                        f"HTTP 状态码: {response.status_code}",
+                        response.status_code,
+                    )
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    data.extend(chunk)
+                    if len(data) > max_bytes:
+                        raise FetchError("下载超过大小上限")
+                content_type = response.headers.get("content-type", "")
+                charset = response.encoding or "utf-8"
+                return FetchResult(
+                    data=bytes(data),
+                    final_url=current,
+                    content_type=content_type,
+                    charset=charset,
+                )
+            finally:
+                await response.aclose()
+    raise FetchError("重定向次数超过上限")
+
+
+def decode_text(result: FetchResult) -> str:
+    return result.data.decode(result.charset, errors="replace")

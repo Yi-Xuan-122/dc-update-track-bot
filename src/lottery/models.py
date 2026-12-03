@@ -4,7 +4,7 @@ from enum import Enum
 from typing import List, Optional
 import datetime
 import re
-from src import config
+from src.config import UTC_PLUS_8
 
 
 class LotteryConfigError(ValueError):
@@ -73,8 +73,8 @@ def parse_role_ids(role_text: Optional[str], default_role_id: Optional[int]) -> 
 
 def normalize_lottery_time(draw_time: datetime.datetime) -> datetime.datetime:
     if draw_time.tzinfo is None:
-        return draw_time.replace(tzinfo=config.UTC_PLUS_8)
-    return draw_time.astimezone(config.UTC_PLUS_8)
+        return draw_time.replace(tzinfo=UTC_PLUS_8)
+    return draw_time.astimezone(UTC_PLUS_8)
 
 
 def format_lottery_draw_time(draw_time: datetime.datetime) -> str:
@@ -99,7 +99,7 @@ def parse_draw_time(
     draw_after_minutes: Optional[int],
     draw_at_str: Optional[str],
 ) -> tuple[DrawTimeType, datetime.datetime, Optional[int]]:
-    utc8 = config.UTC_PLUS_8
+    utc8 = UTC_PLUS_8
     now = datetime.datetime.now(utc8)
     if draw_after_minutes is not None and draw_at_str is not None:
         raise LotteryConfigError("开奖时间只能选择一种方式。")
@@ -111,7 +111,8 @@ def parse_draw_time(
         return DrawTimeType.DURATION, now + datetime.timedelta(minutes=draw_after_minutes), draw_after_minutes
     if not re.fullmatch(r"\d{2}-\d{2}-\d{2}:\d{2}", draw_at_str or ""):
         raise LotteryConfigError("开奖时间格式必须为 MM-DD-HH:MM，例如 02-24-12:00。")
-    match = re.fullmatch(r"(\d{2})-(\d{2})-(\d{2}):(\d{2})", draw_at_str)
+    draw_at_value = draw_at_str or ""
+    match = re.fullmatch(r"(\d{2})-(\d{2})-(\d{2}):(\d{2})", draw_at_value)
     if not match:
         raise LotteryConfigError("开奖时间格式必须为 MM-DD-HH:MM，例如 02-24-12:00。")
     month, day, hour, minute = map(int, match.groups())

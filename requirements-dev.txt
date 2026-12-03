@@ -1,2 +1,7 @@
-black>=23.7.0
-pylint>=2.17.0
+-r requirements.txt
+ruff>=0.17.6
+pyright>=1.1.414
+pytest>=9.2.0
+pytest-asyncio>=1.5.0
+pip-audit>=2.7.0
+vulture>=2.11

@@ -1,47 +1,61 @@
-import os 
-from dotenv import load_dotenv
-from src.bot_app import MyBot
+"""进程入口。
+
+导入阶段只加载标准库与纯类型；服务创建、数据库连接与网络客户端
+全部在 main() 内完成。
+"""
+
+from __future__ import annotations
+
 import logging
-import logging.handlers
 import sys
 
-# --- LOGGING CONFIG
-logger = logging.getLogger()
-log_format = logging.Formatter(
-    '[%(asctime)s] [%(levelname)-8s] [%(name)s]: %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
-)
-console_handler = logging.StreamHandler(sys.stdout)
-console_handler.setFormatter(log_format)
-file_handler = logging.handlers.RotatingFileHandler(
-    filename='/tmp/bot.log', 
-    encoding='utf-8', 
-    maxBytes=32 * 1024 * 1024,  # 32 MiB
-    backupCount=5,  # 保留5个备份
-    mode='a'
-)
-file_handler.setFormatter(log_format)
-logger.addHandler(console_handler)
-logger.addHandler(file_handler)
-# --- END ---
-load_dotenv()
 
-def main():
-    log_level_str = os.getenv("LOG_LEVEL", "INFO").upper()
-    log_level = getattr(logging,log_level_str,None)
-    if not isinstance(log_level, int):
-        log_level = logging.INFO
-        logger.warning(f"无效的日志级别 '{log_level_str}'。将使用默认级别 'INFO'。")
-    logger.setLevel(log_level)
-    logger.info(f"日志级别已设置为 {log_level_str}")
-    
-    DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-    if not DISCORD_TOKEN:
-        logging.error("Error: DISCORD_TOKEN is not set in the .env file.")
-        return
-    
-    bot = MyBot()
-    logging.info("机器人正在启动...")
-    bot.run(DISCORD_TOKEN)
+def _bootstrap_log(message: str) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+    )
+    logging.getLogger("bootstrap").info(message)
+
+
+def main() -> int:
+    from src.config import ConfigError, load_config
+    from src.core.logging import LoggingRuntime
+
+    runtime: LoggingRuntime | None = None
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        _bootstrap_log(f"配置无效: {exc}")
+        return 2
+
+    runtime = LoggingRuntime(config.logging.to_runtime())
+    try:
+        runtime.start()
+    except Exception:
+        _bootstrap_log("日志运行时初始化失败")
+        return 1
+    log = logging.getLogger("main")
+    try:
+        from src.bot_app import MyBot
+
+        bot = MyBot(config)
+        try:
+            bot.run(config.bot.token, log_handler=None)
+        except KeyboardInterrupt:
+            log.info("收到中断信号", extra={"event": "interrupted"})
+            return 0
+        except Exception:
+            log.critical(
+                "启动失败",
+                extra={"event": "startup_failed", "category": "startup"},
+                exc_info=True,
+            )
+            return 1
+        return 0
+    finally:
+        runtime.shutdown()
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

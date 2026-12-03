@@ -3,7 +3,7 @@ from discord import ui
 import logging
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from src.summary.summary_command import summarizerCog
+    pass
 logger = logging.getLogger(__name__)
 
 class summary_check_view(ui.View):

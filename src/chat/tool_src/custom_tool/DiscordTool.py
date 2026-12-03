@@ -1,11 +1,11 @@
-import discord
 import logging
 import time
-import json
+import discord
 from typing import Dict, Any, Optional
 from src.chat.tool_src.tool_base import BaseTool
-from src.config import TARGET_GUILD_ID, ADMIN_IDS
-from src.chat.gemini_format import gemini_manager
+from src.config import get_config
+from src.llm import MediaService
+from src.llm.types import ImagePart
 
 log = logging.getLogger(__name__)
 
@@ -13,6 +13,17 @@ class DiscordTool(BaseTool):
     def __init__(self):
         self.bot: Optional[discord.Client] = None
         self.blacklist_storage: Dict[int, float] = {}
+        self._media: Optional[MediaService] = None
+
+    def _media_service(self) -> MediaService:
+        if self._media is None:
+            self._media = MediaService(get_config().media)
+        return self._media
+
+    async def close(self) -> None:
+        if self._media is not None:
+            await self._media.close()
+            self._media = None
 
     def set_bot(self, bot: discord.Client):
         self.bot = bot
@@ -53,6 +64,14 @@ class DiscordTool(BaseTool):
             }
         }
 
+    @property
+    def required_parameters(self):
+        return ["instruction", "user_id"]
+
+    @property
+    def effect(self) -> str:
+        return "WRITE"
+
     async def execute(self, instruction: str, user_id: str, duration: int = 0, **kwargs) -> Any:
         if not self.bot:
             return "[DiscordTool]Error: Bot instance not initialized."
@@ -71,25 +90,30 @@ class DiscordTool(BaseTool):
         else:
             return f"[DiscordTool]Error: Unknown instruction '{instruction}'"
 
-    async def _fetch_b64(self, url: str) -> str:
-        """辅助函数：下载并转码"""
-        if not url: 
-            return "None"
+    async def _fetch_image(self, url: Optional[str]) -> Optional[ImagePart]:
+        """下载图片并返回结构化图片内容，不把 Base64 当作普通文本。"""
+        if not url:
+            return None
         try:
-            b64_data = await gemini_manager.get_image_base64(url)
-            return b64_data if b64_data else "Failed to fetch image data"
+            blob = await self._media_service().fetch(url)
+            return ImagePart(data=blob.data, mime_type=blob.mime_type)
         except Exception as e:
-            log.error(f"Failed to fetch b64 for {url}: {e}")
-            return f"Error: {e}"
+            log.error(f"Failed to fetch image: {e}")
+            return None
 
-    async def _get_raw_user_data_and_urls(self, user_id: int) -> Dict[str, Any]:
+    async def _get_raw_user_data_and_urls(
+        self, user_id: int
+    ) -> Optional[Dict[str, Any]]:
         """
         核心方法：绕过 member/user 对象，直接调用 API 获取 Hash 并手动拼接 URL
         """
+        bot = self.bot
+        if bot is None:
+            return None
         try:
             # 1. 使用 bot.http 直接请求 Discord API /users/{id}
             # 返回的是最原始的 JSON 字典，不依赖本地缓存
-            raw_data = await self.bot.http.get_user(user_id)
+            raw_data = await bot.http.get_user(user_id)
         except discord.NotFound:
             return None
         except Exception as e:
@@ -133,15 +157,18 @@ class DiscordTool(BaseTool):
             "bot": raw_data.get('bot', False)
         }
 
-    async def _handle_get_profile(self, user_id: int, context_guild_id: Optional[int]) -> str:
+    async def _handle_get_profile(self, user_id: int, context_guild_id: Optional[int]) -> Dict[str, Any]:
+        bot = self.bot
+        if bot is None:
+            return {"error": "Bot instance not initialized."}
         # 1. 获取最底层的原始数据 (Global)
         raw_user = await self._get_raw_user_data_and_urls(user_id)
         if not raw_user:
-            return f"[DiscordTool]Error: User {user_id} not found via Raw API."
+            return {"error": f"User {user_id} not found via Raw API."}
 
         # 2. 获取上下文 Guild 信息 (Member)
-        target_guild_id = context_guild_id if context_guild_id else TARGET_GUILD_ID
-        guild = self.bot.get_guild(target_guild_id)
+        target_guild_id = context_guild_id
+        guild = bot.get_guild(target_guild_id) if target_guild_id else None
         
         member = None
         server_avatar_url = None
@@ -159,13 +186,17 @@ class DiscordTool(BaseTool):
             if member and member.guild_avatar:
                 server_avatar_url = str(member.guild_avatar.url)
 
-        # 3. 统一通过 gemini_manager 下载图片
-        global_avatar_b64 = await self._fetch_b64(raw_user['avatar_url'])
-        banner_b64 = await self._fetch_b64(raw_user['banner_url'])
-        server_avatar_b64 = await self._fetch_b64(server_avatar_url)
+        # 3. 图片通过 Media Service 下载，作为结构化图片内容附加
+        images: list[ImagePart] = []
+        global_avatar = await self._fetch_image(raw_user['avatar_url'])
+        banner = await self._fetch_image(raw_user['banner_url'])
+        server_avatar = await self._fetch_image(server_avatar_url)
+        for image in (global_avatar, banner, server_avatar):
+            if image is not None:
+                images.append(image)
 
         # 4. 构造返回数据
-        info = {
+        info: Dict[str, Any] = {
             "Global Info (Raw API)": {
                 "Username": raw_user['username'],
                 "Global Name": raw_user['global_name'],
@@ -174,8 +205,8 @@ class DiscordTool(BaseTool):
                 "Avatar URL": raw_user['avatar_url'],
                 "Banner URL": raw_user['banner_url'] if raw_user['banner_url'] else "None",
                 "Accent Color": str(raw_user['accent_color']),
-                "Avatar_Base64_Data": global_avatar_b64,
-                "Banner_Base64_Data": banner_b64
+                "Avatar": "attached" if global_avatar else "None",
+                "Banner": "attached" if banner else "None"
             }
         }
 
@@ -186,27 +217,36 @@ class DiscordTool(BaseTool):
                 if value and perm in ['administrator', 'manage_guild', 'ban_members', 'kick_members', 'manage_messages', 'mention_everyone']:
                     key_permissions.append(perm)
 
-            info[f"Server Profile ({guild.name})"] = {
+            info[f"Server Profile ({guild.name if guild else 'unknown'})"] = {
                 "Nickname": member.display_name,
                 "Joined At": str(member.joined_at),
                 "Server Avatar URL": server_avatar_url if server_avatar_url else "Same as Global",
-                "Server_Avatar_Base64_Data": server_avatar_b64 if server_avatar_url else "Same as Global",
+                "Server Avatar": "attached" if server_avatar else "Same as Global",
                 "Roles": roles,
                 "Key Permissions": key_permissions,
                 "Status": str(member.status)
             }
         else:
-            guild_name = guild.name if guild else f"ID:{target_guild_id}"
+            guild_name = (
+                guild.name
+                if guild
+                else (
+                    "无 Guild 上下文"
+                    if target_guild_id is None
+                    else f"ID:{target_guild_id}"
+                )
+            )
             info["Server Profile"] = f"User is NOT in the guild: {guild_name}"
 
-        return json.dumps(info, ensure_ascii=False)
+        info["_tool_images"] = images
+        return info
 
     async def _handle_block_user(self, user_id: int, duration_minutes: int) -> str:
         if duration_minutes <= 0:
             return "[DiscordTool]Error: duration 必须大于 0 分钟。"
         if duration_minutes > 1440:
             duration_minutes = 1440
-        if user_id in ADMIN_IDS:
+        if user_id in get_config().bot.admin_ids:
             return "[DiscordTool]Error: 不可对Admin/Master使用"
 
         expiry_time = time.time() + (duration_minutes * 60)

@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "knowledge": {
+      "enabled": false,
+      "transport": "streamable_http",
+      "url": "http://knowledge-mcp:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer ${KNOWLEDGE_TOKEN}"
+      },
+      "allowedTools": ["search", "get_document"],
+      "timeout": 60,
+      "maxConcurrency": 4,
+      "toolPolicies": {
+        "search": {
+          "authority": "AGENT_AUTHORITY",
+          "effect": "READ_ONLY",
+          "requiredPermissions": [],
+          "allowedInDm": true
+        }
+      }
+    },
+    "calculator": {
+      "enabled": false,
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "calculator_server"],
+      "allowedTools": ["calculate"],
+      "timeout": 30,
+      "maxConcurrency": 2
+    }
+  }
+}

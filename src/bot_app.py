@@ -1,296 +1,642 @@
-import importlib
+"""组合根。
+
+MyBot 显式创建并持有数据库、调度器与配置快照；业务 Cog 通过构造
+参数或 Bot 属性取得明确依赖，不在导入阶段启动后台任务。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
 import inspect
-import os
+import logging
+from typing import Any
+
 import discord
 from discord.ext import commands
-from asyncio import Queue
-import datetime
-from src import config , database
-from dotenv import load_dotenv
-from src.track.db import setup_database
-from src.track.track_command import SubscriptionView , setup_commands
+from discord.errors import Forbidden
+
+from src.config import (
+    AppConfig,
+    ConfigError,
+    get_config,
+    get_utc8_now_str,
+)
+from src.config_reload import prepare_reload, publish
+from src.core.errors import StartupError
+from src.core.lifecycle import (
+    ApplicationLifecycle,
+    ApplicationState,
+    HealthRegistry,
+    LifecycleError,
+    ModuleState,
+)
+from src.database import Database
+from src.scheduler.models import FetchError, HistoryRequest
+from src.scheduler.service import HistoryError, HistoryService
+from src.tools.runtime import ToolRuntime
 from src.lottery.db import setup_lottery_tables
 from src.lottery.command import setup_lottery_commands
 from src.lottery.scheduler import LotteryScheduler
+from src.track.db import check_and_create_user, setup_database
+from src.track.track_command import SubscriptionView, setup_commands
 from src.track.track_ui import TrackNewThreadView
-from src.config import get_utc8_now_str
-import asyncio
-from src.track.db import check_and_create_user
-from discord.errors import Forbidden
-import logging
+
 log = logging.getLogger(__name__)
 
-# --- 机器人核心类 ---
+
 class MyBot(commands.Bot):
-    def __init__(self):
+    def __init__(
+        self,
+        config: AppConfig,
+        runtime_file: str = "config/runtime.env",
+    ) -> None:
         intents = discord.Intents.default()
         intents.guilds = True
         super().__init__(command_prefix="!", intents=intents)
-        self.thread_creation_queue = Queue()
-        self.start_time = datetime.datetime.now(datetime.timezone.utc)
+        self.config = config
+        self.runtime_file = runtime_file
+        self.lifecycle = ApplicationLifecycle()
+        self.health = HealthRegistry()
+        self.database = Database(config.database)
+        self.history = HistoryService(
+            config.scheduler,
+            self._fetch_history_page,
+            authorizer=self._authorize_history,
+        )
+        self.tools = ToolRuntime(config.tools, config.mcp)
         self.db_pool = None
+        self.thread_creation_queue: asyncio.Queue[discord.Thread] = asyncio.Queue(
+            maxsize=config.track.new_thread_queue_size
+        )
+        self.start_time = datetime.datetime.now(datetime.timezone.utc)
         self.lottery_scheduler: LotteryScheduler | None = None
+        self._thread_task: asyncio.Task[None] | None = None
+        self._closing = False
+        self._ready_logged = False
+        self._retiring: set[asyncio.Task[None]] = set()
+        self.health.register("database")
+        self.health.register("thread_notifier")
+        self.health.register("lottery_scheduler")
+        self.health.register("tools")
+        self.health.register("mcp")
+        self.tools.on_mcp_state = self._on_mcp_state
+        self.apply_settings(config)
 
-        self.apply_runtime_config()
+    def apply_settings(self, config: AppConfig) -> None:
+        """把不可变快照映射为旧 UI 读取的 Bot 属性。
 
-    def apply_runtime_config(self):
-        """将 config 模块中的运行时配置同步到 Bot 实例。"""
-        self.TARGET_GUILD_ID = config.TARGET_GUILD_ID
-        self.TARGET_GUILD_IDS = config.TARGET_GUILD_IDS
-        self.ADMIN_IDS = config.ADMIN_IDS
-        self.ALLOWED_CHANNELS = config.ALLOWED_CHANNELS
-        self.EMBED_TITLE = config.EMBED_TITLE
-        self.EMBED_TEXT = config.EMBED_TEXT
-        self.EMBED_ERROR = config.EMBED_ERROR
-        self.UPDATE_MENTION_MAX_NUMBER = config.UPDATE_MENTION_MAX_NUMBER
-        self.UPDATE_MENTION_DELAY = config.UPDATE_MENTION_DELAY
-        self.UPDATE_TITLE = config.UPDATE_TITLE
-        self.UPDATE_TEXT = config.UPDATE_TEXT
-        self.UPDATE_ERROR = config.UPDATE_ERROR
-        self.DM_PANEL_TITLE = config.DM_PANEL_TITLE
-        self.DM_PANEL_TEXT = config.DM_PANEL_TEXT
-        self.UPDATES_PER_PAGE = config.UPDATES_PER_PAGE
-        self.MANAGE_SUBS_TITLE = config.MANAGE_SUBS_TITLE
-        self.MANAGE_AUTHORS_TITLE = config.MANAGE_AUTHORS_TITLE
-        self.TRACK_NEW_THREAD_FROM_ALLOWED_CHANNELS = config.TRACK_NEW_THREAD_FROM_ALLOWED_CHANNELS
-        self.VIEW_UPDATES_TITLE = config.VIEW_UPDATES_TITLE
-        self.VIEW_UPDATES_TEXT = config.VIEW_UPDATES_TEXT
-        self.TRACK_NEW_THREAD_EMBED_TITLE = config.TRACK_NEW_THREAD_EMBED_TITLE
-        self.TRACK_NEW_THREAD_EMBED_TEXT = config.TRACK_NEW_THREAD_EMBED_TEXT
-        self.LOTTERY_SETUP = config.LOTTERY_SETUP
+        这是迁移期的兼容层；业务层新增代码应直接读取 config。
+        """
+
+        self.TARGET_GUILD_ID = (
+            config.bot.target_guild_ids[0] if config.bot.target_guild_ids else None
+        )
+        self.TARGET_GUILD_IDS = list(config.bot.target_guild_ids)
+        self.ADMIN_IDS = set(config.bot.admin_ids)
+        self.ALLOWED_CHANNELS = set(config.bot.allowed_channels)
+        self.LLM_ALLOW_CHANNELS = set(config.llm.allow_channels)
+        track = config.track
+        self.EMBED_TITLE = track.embed_title
+        self.EMBED_TEXT = track.embed_text
+        self.EMBED_ERROR = track.embed_error
+        self.UPDATE_TITLE = track.update_title
+        self.UPDATE_TEXT = track.update_text
+        self.UPDATE_ERROR = track.update_error
+        self.DM_PANEL_TITLE = track.dm_panel_title
+        self.DM_PANEL_TEXT = track.dm_panel_text
+        self.VIEW_UPDATES_TITLE = track.view_updates_title
+        self.VIEW_UPDATES_TEXT = track.view_updates_text
+        self.MANAGE_SUBS_TITLE = track.manage_subs_title
+        self.MANAGE_AUTHORS_TITLE = track.manage_authors_title
+        self.TRACK_NEW_THREAD_EMBED_TITLE = track.new_thread_embed_title
+        self.TRACK_NEW_THREAD_EMBED_TEXT = track.new_thread_embed_text
+        self.UPDATE_MENTION_MAX_NUMBER = track.mention_max
+        self.UPDATE_MENTION_DELAY = track.mention_delay_ms
+        self.UPDATES_PER_PAGE = track.updates_per_page
+        self.TRACK_NEW_THREAD_FROM_ALLOWED_CHANNELS = (
+            1 if track.new_thread_from_allowed_channels else 0
+        )
+        self.LOTTERY_SETUP = 1 if config.lottery.enabled else 0
+        self.SUMMARY_SETUP = 1 if config.summary.enabled else 0
+        self.LLM_CHAT_SETUP = 1 if config.chat.enabled else 0
+        self.tools.configure(config)
+
+    def _on_mcp_state(self, server_id: str, state: str) -> None:
+        if self._closing:
+            return
+        self._refresh_mcp_health()
+
+    def _refresh_mcp_health(self) -> None:
+        if not self.config.mcp.enabled or self._closing:
+            return
+        snapshot = self.tools.mcp_snapshot()
+        target = (
+            ModuleState.RUNNING
+            if snapshot
+            and all(item.get("state") == "READY" for item in snapshot.values())
+            else ModuleState.DEGRADED
+        )
+        health = self.health.get("mcp")
+        try:
+            if health.state is ModuleState.STARTING:
+                self.health.set_state("mcp", ModuleState.RUNNING)
+            if self.health.get("mcp").state is not target:
+                self.health.set_state("mcp", target)
+            self.health.get("mcp").details["servers"] = snapshot
+        except LifecycleError:
+            log.debug(
+                "MCP 健康状态更新被生命周期拒绝",
+                extra={"event": "mcp_health_transition_rejected"},
+            )
 
     async def _remove_cog_if_loaded(self, cog_name: str) -> bool:
-        current_cog = self.get_cog(cog_name)
-        if current_cog is None:
+        current = self.get_cog(cog_name)
+        if current is None:
             return False
-        remove_result = self.remove_cog(cog_name)
-        if inspect.isawaitable(remove_result):
-            await remove_result
+        close = getattr(current, "close", None)
+        if close is not None:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+        result = self.remove_cog(cog_name)
+        if inspect.isawaitable(result):
+            await result
         return True
 
-    async def sync_llm_related_cogs(self, force_reload: bool = False):
-        """根据最新配置同步 Summary 与 LLM Chat 两个 Cog。"""
-        if config.SUMMARY_SETUP == 1:
+    async def _detach_cog(self, cog_name: str) -> Any:
+        current = self.get_cog(cog_name)
+        if current is None:
+            return None
+        result = self.remove_cog(cog_name)
+        if inspect.isawaitable(result):
+            await result
+        return current
+
+    def _schedule_retire(self, cog: Any, tools: ToolRuntime | None) -> None:
+        if cog is None and tools is None:
+            return
+        task = asyncio.create_task(self._retire(cog, tools))
+        self._retiring.add(task)
+        task.add_done_callback(self._retiring.discard)
+
+    async def _retire(self, cog: Any, tools: ToolRuntime | None) -> None:
+        try:
+            if cog is not None:
+                close = getattr(cog, "close", None)
+                if close is not None:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
+        except Exception:
+            log.exception("旧代际 Cog 退役失败", extra={"event": "cog_retire_failed"})
+        if tools is not None and tools is not self.tools:
+            try:
+                await tools.close()
+            except Exception:
+                log.exception(
+                    "旧代际 ToolRuntime 退役失败",
+                    extra={"event": "tools_retire_failed"},
+                )
+
+    async def _prepare_l2(self, prepared: Any) -> tuple[Any, Any, Any, ToolRuntime]:
+        candidate = prepared.candidate
+        old_tools = self.tools
+        new_tools: ToolRuntime | None = None
+        new_chat: Any = None
+        new_summary: Any = None
+        try:
+            if any(key.startswith("mcp.") for key in prepared.diff.l2_keys):
+                new_tools = ToolRuntime(
+                    candidate.tools,
+                    candidate.mcp,
+                    discord_tool=old_tools.discord_tool,
+                    owns_discord_tool=False,
+                )
+                await new_tools.start(self, candidate)
+                if new_tools.mcp is not None:
+                    await new_tools.mcp.wait_ready(candidate.mcp.connect_timeout)
+            target_tools = new_tools or old_tools
+            if candidate.chat.enabled:
+                from src.chat.chat_src import LLM_Chat
+
+                new_chat = LLM_Chat(self, candidate, target_tools)
+            if candidate.summary.enabled:
+                from src.summary.summary_command import summarizerCog
+
+                new_summary = summarizerCog(self, candidate)
+                if new_summary.llm is None:
+                    raise ConfigError("Summary 新代际初始化失败")
+            return new_chat, new_summary, old_tools, target_tools
+        except Exception:
+            if new_chat is not None:
+                await new_chat.close()
+            if new_summary is not None:
+                await new_summary.close()
+            if new_tools is not None:
+                await new_tools.close()
+            raise
+
+    async def _apply_l2(self, prepared: Any) -> None:
+        if self._retiring:
+            raise ConfigError("上一代服务尚未释放，拒绝新的 L2 切换")
+        new_chat, new_summary, old_tools, target_tools = await self._prepare_l2(
+            prepared
+        )
+        old_chat = await self._detach_cog("LLM_Chat")
+        old_summary = await self._detach_cog("summarizerCog")
+        try:
+            if new_summary is not None:
+                result = self.add_cog(new_summary)
+                if inspect.isawaitable(result):
+                    await result
+            if new_chat is not None:
+                result = self.add_cog(new_chat)
+                if inspect.isawaitable(result):
+                    await result
+        except Exception:
+            await self._remove_cog_if_loaded("summarizerCog")
+            await self._remove_cog_if_loaded("LLM_Chat")
+            if old_summary is not None:
+                result = self.add_cog(old_summary)
+                if inspect.isawaitable(result):
+                    await result
+            if old_chat is not None:
+                result = self.add_cog(old_chat)
+                if inspect.isawaitable(result):
+                    await result
+            if new_summary is not None:
+                await new_summary.close()
+            if new_chat is not None:
+                await new_chat.close()
+            if target_tools is not old_tools:
+                await target_tools.close()
+            raise
+        publish(prepared)
+        self.config = prepared.candidate
+        if target_tools is not old_tools:
+            old_tools.release_discord_tool()
+            target_tools.claim_discord_tool()
+            target_tools.on_mcp_state = self._on_mcp_state
+            self.tools = target_tools
+        self.apply_settings(self.config)
+        self._schedule_retire(
+            old_chat, old_tools if target_tools is not old_tools else None
+        )
+        self._schedule_retire(old_summary, None)
+        self._refresh_mcp_health()
+
+    async def sync_llm_related_cogs(self, force_reload: bool = False) -> None:
+        config = self.config
+        if config.summary.enabled:
             from src.summary.summary_command import summarizerCog
+
             if force_reload:
                 await self._remove_cog_if_loaded("summarizerCog")
             if self.get_cog("summarizerCog") is None:
-                await self.add_cog(summarizerCog(self))
-                logging.info("开启Summary功能")
-        else:
-            if await self._remove_cog_if_loaded("summarizerCog"):
-                logging.info("关闭Summary功能")
+                result = self.add_cog(summarizerCog(self))
+                if inspect.isawaitable(result):
+                    await result
+                log.info("Summary 功能已加载", extra={"event": "cog_loaded"})
+        elif await self._remove_cog_if_loaded("summarizerCog"):
+            log.info("Summary 功能已关闭", extra={"event": "cog_unloaded"})
 
-        if config.LLM_CHAT_SETUP == 1:
+        if config.chat.enabled:
             from src.chat.chat_src import LLM_Chat
+
             if force_reload:
                 await self._remove_cog_if_loaded("LLM_Chat")
             if self.get_cog("LLM_Chat") is None:
-                await self.add_cog(LLM_Chat(self))
-                logging.info("开启LLM_Chat功能")
+                result = self.add_cog(LLM_Chat(self))
+                if inspect.isawaitable(result):
+                    await result
+                log.info("LLM Chat 功能已加载", extra={"event": "cog_loaded"})
+        elif await self._remove_cog_if_loaded("LLM_Chat"):
+            log.info("LLM Chat 功能已关闭", extra={"event": "cog_unloaded"})
+
+    async def reload_runtime_settings(self) -> dict[str, Any]:
+        """读取候选配置并发布快照。
+
+        L1 直接更新；L2 重新创建 LLM/Chat/Summary 服务或 MCP 管理器；
+        L3 键由 prepare_reload 直接拒绝。
+        """
+
+        current = get_config()
+        prepared = prepare_reload(
+            current, runtime_file=self.runtime_file, require_secrets=True
+        )
+        if prepared.diff.l2_keys:
+            await self._apply_l2(prepared)
         else:
-            if await self._remove_cog_if_loaded("LLM_Chat"):
-                logging.info("关闭LLM_Chat功能")
-
-    async def reload_runtime_settings(self) -> dict:
-        """热重载 .env、配置模块与 LLM 相关提示词/功能。"""
-        old_blacklist_storage = None
-        try:
-            from src.chat.tool_src import tool_manager as current_tool_manager
-            old_blacklist_storage = dict(getattr(current_tool_manager.discord_tool, "blacklist_storage", {}))
-        except Exception:
-            old_blacklist_storage = None
-
-        load_dotenv(override=True)
-
-        module_specs = [
-            ("src.config", False),
-            ("src.chat.chat_env", True),
-            ("src.summary.summary_env", True),
-            ("src.chat.tool_src.custom_tool.searxng", True),
-            ("src.chat.tool_src.custom_tool.DiscordTool", True),
-            ("src.chat.tool_src", False),
-            ("src.llm", False),
-            ("src.summary.summary_command", True),
-            ("src.chat.chat_src", True),
-        ]
-        module_statuses: list[tuple[str, str]] = []
-
-        for module_name, optional in module_specs:
-            try:
-                module = importlib.import_module(module_name)
-                importlib.reload(module)
-                module_statuses.append((module_name, "ok"))
-            except ModuleNotFoundError:
-                if optional:
-                    module_statuses.append((module_name, "skip"))
-                    continue
-                raise
-
-        self.apply_runtime_config()
-
-        from src.chat.tool_src import tool_manager
-        if old_blacklist_storage is not None and getattr(tool_manager, "discord_tool", None):
-            tool_manager.discord_tool.blacklist_storage.update(old_blacklist_storage)
-        tool_manager.set_bot_instance(self)
-
-        await self.sync_llm_related_cogs(force_reload=True)
-
-        log_level_str = os.getenv("LOG_LEVEL", "INFO").upper()
-        log_level = getattr(logging, log_level_str, logging.INFO)
-        logging.getLogger().setLevel(log_level)
-
+            publish(prepared)
+            self.config = prepared.candidate
+            self.apply_settings(self.config)
+            await self.sync_llm_related_cogs(force_reload=True)
+        level = logging.getLevelName(self.config.logging.level.upper())
+        logging.getLogger().setLevel(level if isinstance(level, int) else logging.INFO)
         return {
-            "module_statuses": module_statuses,
-            "summary_enabled": config.SUMMARY_SETUP == 1,
-            "llm_chat_enabled": config.LLM_CHAT_SETUP == 1,
-            "admin_count": len(self.ADMIN_IDS),
-            "log_level": log_level_str,
+            "module_statuses": [("config", "ok")],
+            "summary_enabled": self.config.summary.enabled,
+            "llm_chat_enabled": self.config.chat.enabled,
+            "admin_count": len(self.config.bot.admin_ids),
+            "log_level": self.config.logging.level,
+            "changed_keys": list(prepared.diff.changed_keys),
         }
 
-    async def setup_hook(self):
-        # 0.启动COG模块
-        await self.sync_llm_related_cogs()
-
-        # 1. 初始化数据库连接池
-        self.db_pool = await database.create_db_pool()
-        if not self.db_pool:
-            logging.critical("数据库连接失败，机器人无法启动。")
-            await self.close()
-            return
-        
-        # 2. 自动创建表
-        await setup_database(self.db_pool)
-        if self.LOTTERY_SETUP == 1:
-            await setup_lottery_tables(self.db_pool)
-            logging.info("开启Lottery功能")
-        else:
-            logging.info("关闭Lottery功能")
-
-        # 3. 注册指令
-        target_guild_ids = self.TARGET_GUILD_IDS or ([self.TARGET_GUILD_ID] if self.TARGET_GUILD_ID else [])
-        if not target_guild_ids:
-            logging.critical("未配置任何 TARGET_GUILD_ID，无法注册指令。")
-            await self.close()
-            return
-        for index, guild_id in enumerate(target_guild_ids):
-            target_guild = discord.Object(id=guild_id)
-            setup_commands(self.tree, target_guild, include_global=(index == 0))
-            if self.LOTTERY_SETUP == 1:
-                setup_lottery_commands(self.tree, target_guild)
-
-        # 4. 注册持久化视图
-        self.add_view(SubscriptionView())
-        self.add_view(TrackNewThreadView())
-
-        # 5. 同步指令
+    async def setup_hook(self) -> None:
+        config = self.config
+        self.lifecycle.begin()
         try:
-            total_synced = 0
-            for guild_id in target_guild_ids:
+            self.health.set_state("database", ModuleState.STARTING)
+            await self.database.start()
+            self.db_pool = self.database.pool
+            self.health.set_state("database", ModuleState.RUNNING)
+            self.health.record_success("database", self.database.snapshot())
+
+            await setup_database(self.database.require_pool())
+            if config.lottery.enabled:
+                await setup_lottery_tables(self.database.require_pool())
+
+            await self.history.start()
+
+            self.health.set_state("tools", ModuleState.STARTING)
+            if config.mcp.enabled:
+                self.health.set_state("mcp", ModuleState.STARTING)
+            else:
+                self.health.set_state("mcp", ModuleState.DISABLED)
+            await self.tools.start(self)
+            self.health.set_state("tools", ModuleState.RUNNING)
+            if config.mcp.enabled:
+                self.health.set_state("mcp", ModuleState.RUNNING)
+                self._refresh_mcp_health()
+
+            await self.sync_llm_related_cogs()
+
+            target_guild_ids = config.bot.target_guild_ids
+            if not target_guild_ids:
+                raise StartupError("未配置任何目标 Guild", code="no_target_guild")
+            for index, guild_id in enumerate(target_guild_ids):
                 target_guild = discord.Object(id=guild_id)
-                logging.info(f"正在尝试将指令同步到服务器 ID: {target_guild.id}...")
-                synced_commands = await self.tree.sync(guild=target_guild)
-                total_synced += len(synced_commands)
-            synced_global = await self.tree.sync(guild=None)
-            logging.info(f"成功同步了 {total_synced + len(synced_global)} 个指令。")
-        except Exception as e:
-            logging.critical(f"指令同步时发生严重错误: {e}")
+                setup_commands(self.tree, target_guild, include_global=(index == 0))
+                if config.lottery.enabled:
+                    setup_lottery_commands(self.tree, target_guild)
 
-        # 6. 启动后台任务
-        self.loop.create_task(self.thread_processor_task())
-        if self.LOTTERY_SETUP == 1:
-            self.lottery_scheduler = LotteryScheduler(self)
-            self.lottery_scheduler.start()
-        if self.TRACK_NEW_THREAD_FROM_ALLOWED_CHANNELS == 1:
-            logging.info("启用追踪新帖子功能")
-        else:
-            logging.info("关闭追踪新帖子功能")
+            self.add_view(SubscriptionView())
+            self.add_view(TrackNewThreadView())
 
-    async def on_ready(self):
-        logging.info(f'机器人 {self.user} 已成功登录并准备就绪！')
+            try:
+                total_synced = 0
+                for guild_id in target_guild_ids:
+                    synced = await self.tree.sync(guild=discord.Object(id=guild_id))
+                    total_synced += len(synced)
+                synced_global = await self.tree.sync(guild=None)
+                log.info(
+                    "指令同步完成 count=%s",
+                    total_synced + len(synced_global),
+                    extra={"event": "commands_synced"},
+                )
+            except Exception:
+                log.exception(
+                    "指令同步失败，保留已注册的本地指令",
+                    extra={"event": "commands_sync_failed"},
+                )
 
-    async def on_thread_create(self, thread: discord.Thread):
-        if self.TRACK_NEW_THREAD_FROM_ALLOWED_CHANNELS != 1:
+            self._thread_task = asyncio.create_task(self.thread_processor_task())
+            self.health.set_state("thread_notifier", ModuleState.STARTING)
+            self.health.set_state("thread_notifier", ModuleState.RUNNING)
+
+            if config.lottery.enabled:
+                self.lottery_scheduler = LotteryScheduler(self)
+                self.lottery_scheduler.start()
+                self.health.set_state("lottery_scheduler", ModuleState.STARTING)
+                self.health.set_state("lottery_scheduler", ModuleState.RUNNING)
+            else:
+                self.health.set_state("lottery_scheduler", ModuleState.DISABLED)
+
+            self.lifecycle.mark_running()
+        except Exception as exc:
+            self.lifecycle.fail(type(exc).__name__)
+            log.critical(
+                "初始化失败，开始逆序清理",
+                extra={"event": "startup_failed"},
+                exc_info=True,
+            )
+            await self.close()
+            if isinstance(exc, StartupError):
+                raise
+            raise StartupError("初始化失败", code="startup_failed") from exc
+
+    async def close(self) -> None:
+        if self._closing:
             return
-        if thread.parent_id not in self.ALLOWED_CHANNELS:
+        self._closing = True
+        try:
+            if self.lifecycle.state is not ApplicationState.STOPPED:
+                self.lifecycle.begin_stop()
+        except LifecycleError:
+            pass
+
+        task = self._thread_task
+        self._thread_task = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        if self.lottery_scheduler is not None:
+            try:
+                await self.lottery_scheduler.stop()
+            except Exception:
+                log.exception(
+                    "LotteryScheduler 停止失败",
+                    extra={"event": "scheduler_stop_failed"},
+                )
+            self.lottery_scheduler = None
+
+        await self.history.stop()
+
+        for cog_name in list(self.cogs):
+            try:
+                await self._remove_cog_if_loaded(cog_name)
+            except Exception:
+                log.exception(
+                    "Cog 卸载失败",
+                    extra={"event": "cog_unload_failed", "cog": cog_name},
+                )
+
+        if self._retiring:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *list(self._retiring), return_exceptions=True
+                    ),
+                    timeout=10.0,
+                )
+            except TimeoutError:
+                log.warning(
+                    "旧代际关闭超时",
+                    extra={"event": "generation_close_timeout"},
+                )
+
+        await self.tools.close()
+        await self.database.close()
+        try:
+            await super().close()
+        finally:
+            try:
+                self.lifecycle.mark_stopped()
+            except LifecycleError:
+                pass
+
+    async def _fetch_history_page(
+        self, channel_id: int, before: int | None, limit: int
+    ):
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(channel_id)
+            except discord.NotFound as exc:
+                raise FetchError("频道不存在", retryable=False, status=404) from exc
+            except discord.Forbidden as exc:
+                raise FetchError("无权限读取频道", retryable=False, status=403) from exc
+            except discord.HTTPException as exc:
+                raise FetchError(
+                    str(exc), retryable=True, status=exc.status
+                ) from exc
+        history = getattr(channel, "history", None)
+        if history is None:
+            raise FetchError("频道不支持读取历史", retryable=False)
+        before_obj = discord.Object(id=before) if before is not None else None
+        try:
+            return [
+                message
+                async for message in history(
+                    limit=limit, before=before_obj, oldest_first=False
+                )
+            ]
+        except discord.Forbidden as exc:
+            raise FetchError("无权限读取频道历史", retryable=False, status=403) from exc
+        except discord.NotFound as exc:
+            raise FetchError("频道或消息不存在", retryable=False, status=404) from exc
+        except discord.HTTPException as exc:
+            retryable = exc.status in (429, 500, 502, 503, 504)
+            raise FetchError(
+                str(exc), retryable=retryable, status=exc.status
+            ) from exc
+
+    async def _authorize_history(self, request: HistoryRequest) -> None:
+        channel = self.get_channel(request.channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(request.channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                raise HistoryError("channel_not_found", "目标频道不可访问")
+        if request.guild_id == 0:
+            if not isinstance(channel, discord.DMChannel):
+                raise HistoryError("access_denied", "DM 请求目标不是私信频道")
+            if request.requester_id not in self.config.bot.admin_ids:
+                raise HistoryError("access_denied", "只有管理员可以使用私信历史")
             return
-        
-        await database.check_and_create_user(self.db_pool, thread.owner_id)
-        
-        async with self.db_pool.acquire() as conn, conn.cursor() as cursor:
-            sql = "SELECT track_new_thread FROM users WHERE user_id = %s"
-            await cursor.execute(sql, (thread.owner_id,))
-            result = await cursor.fetchone()
-            if not result or result[0] == 1:
-                await self.thread_creation_queue.put(thread)
+        if not isinstance(channel, discord.abc.GuildChannel):
+            raise HistoryError("access_denied", "目标频道不是服务器频道")
+        guild = getattr(channel, "guild", None)
+        if guild is None or guild.id != request.guild_id:
+            raise HistoryError("access_denied", "频道不属于请求的服务器")
+        me = guild.me
+        if me is None:
+            raise HistoryError("access_denied", "无法确认 Bot 的服务器成员身份")
+        permissions = channel.permissions_for(me)
+        if not permissions.view_channel or not permissions.read_message_history:
+            raise HistoryError("access_denied", "Bot 缺少读取目标频道的权限")
+        allowed = self.config.llm.allow_channels
+        parent_id = getattr(channel, "parent_id", None)
+        if request.channel_id not in allowed and parent_id not in allowed:
+            raise HistoryError("access_denied", "目标频道不在授权列表中")
 
-    async def thread_processor_task(self):# 队列中的thread将在这里发送
-            await self.wait_until_ready()
-            while not self.is_closed():
-                try:
-                    thread = await self.thread_creation_queue.get()
-                
-                    max_attempts = 3
-                    attempt_delay = 10
-                    url_buffer = f"https://discord.com/channels/{thread.guild.id}/{thread.id}"
-                    title_buffer = self.TRACK_NEW_THREAD_EMBED_TITLE
-                    text_buffer = self.TRACK_NEW_THREAD_EMBED_TEXT.replace("{{author}}", f"<@{thread.owner_id}>").replace("{{thread_url}}", url_buffer)
-                    embed = discord.Embed(title=title_buffer, description=text_buffer, color=discord.Color.blue()).set_footer(text=f"✅已发送 | At {get_utc8_now_str()}")
-
-                    for attempt in range(max_attempts):
-                        try:
-                            # 尝试发送
-                            await thread.send(embed=embed, view=TrackNewThreadView())
-                            
-                            # 如果上面这行代码没有报错，说明发送成功了
-                            logging.debug(f"{get_utc8_now_str()}|✅ 成功向帖子 '{thread.name}' (ID: {thread.id}) 发送消息。")
-                            break  # 成功后必须 break，跳出重试循环
-
-                        except Forbidden as e:
-                            if e.code == 40058: # 只处理 40058 错误
-                                if attempt < max_attempts - 1: # 如果不是最后一次尝试
-                                    logging.info(f"{get_utc8_now_str()}|⏳ 帖子 {thread.id} 未就绪 (Error 40058)，将在 {attempt_delay} 秒后重试... (尝试 {attempt + 2}/{max_attempts})")
-                                    await asyncio.sleep(attempt_delay)
-                                else: # 如果是最后一次尝试
-                                    logging.error(f"{get_utc8_now_str()}|❌ 在 {max_attempts} 次尝试后，向帖子 {thread.id} 发送消息仍失败 (Error 40058)。")
-                            else:
-                                # 如果是其他 Forbidden 错误，直接报错并跳出循环
-                                logging.error(f"{get_utc8_now_str()}|处理帖子 {thread.id} 时遇到未处理的权限错误: {e}")
-                                break
-                        except Exception as e:
-                            # 捕获其他任何异常，直接报错并跳出循环
-                            logging.error(f"{get_utc8_now_str()}|处理帖子 {thread.id} 时发送消息失败: {e}")
-                            break
-                    
-                    # --- 重试逻辑结束 ---
-                    
-                    self.thread_creation_queue.task_done()
-                    await asyncio.sleep(1)
-
-                except asyncio.CancelledError:
-                    break
-                except Exception as e:
-                    logging.critical(f"Thread processor task 发生严重错误: {e}")
-
-    async def on_thread_create(self,thread:discord.Thread):
-        if self.TRACK_NEW_THREAD_FROM_ALLOWED_CHANNELS != 1 :
+    async def on_ready(self) -> None:
+        if self._ready_logged:
             return
-        if thread.parent_id not in self.ALLOWED_CHANNELS:
+        self._ready_logged = True
+        log.info(
+            "Bot 已登录 user=%s",
+            self.user,
+            extra={"event": "gateway_ready"},
+        )
+
+    async def on_thread_create(self, thread: discord.Thread) -> None:
+        config = self.config
+        if not config.track.new_thread_from_allowed_channels:
             return
-        await check_and_create_user(self.db_pool, thread.owner_id) #假如是新人第一次发帖
-        async with self.db_pool.acquire() as conn:
-                async with conn.cursor() as cursor:
-                    sql = "SELECT track_new_thread FROM users WHERE user_id = %s"
-                    await cursor.execute(sql,(thread.owner_id,))
-                    result = await cursor.fetchone()
-                    if not result or result[0] == 1: #若启用了新帖子启动更新
-                        try:
-                            await self.thread_creation_queue.put(thread) #压入队列
-                        except Exception as e:
-                            logging.critical(f"Error:{e}")
-                await conn.commit()
+        if thread.parent_id not in config.bot.allowed_channels:
+            return
+        pool = self.database.require_pool()
+        await check_and_create_user(pool, thread.owner_id)
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    "SELECT track_new_thread FROM users WHERE user_id = %s",
+                    (thread.owner_id,),
+                )
+                result = await cursor.fetchone()
+        if result and result[0] == 0:
+            return
+        try:
+            self.thread_creation_queue.put_nowait(thread)
+        except asyncio.QueueFull:
+            self.health.record_failure("thread_notifier", "queue_full")
+            log.error(
+                "新帖通知队列已满，拒绝本次通知 thread_id=%s",
+                thread.id,
+                extra={"event": "track_queue_full"},
+            )
 
+    async def thread_processor_task(self) -> None:
+        await self.wait_until_ready()
+        queue = self.thread_creation_queue
+        while not self.is_closed():
+            try:
+                thread = await queue.get()
+            except asyncio.CancelledError:
+                raise
+            try:
+                await self._send_new_thread_notice(thread)
+                self.health.record_success("thread_notifier")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.health.record_failure("thread_notifier", "send_failed")
+                log.exception(
+                    "新帖通知发送失败 thread_id=%s",
+                    thread.id,
+                    extra={"event": "track_notice_failed"},
+                )
+            finally:
+                queue.task_done()
+            await asyncio.sleep(1)
 
-if __name__ == "__main__":
-    bot = MyBot()
-    bot.run(config.BOT_TOKEN)
+    async def _send_new_thread_notice(self, thread: discord.Thread) -> None:
+        config = self.config
+        max_attempts = 3
+        attempt_delay = 10
+        url = f"https://discord.com/channels/{thread.guild.id}/{thread.id}"
+        text = config.track.new_thread_embed_text.replace(
+            "{{author}}", f"<@{thread.owner_id}>"
+        ).replace("{{thread_url}}", url)
+        embed = discord.Embed(
+            title=config.track.new_thread_embed_title,
+            description=text,
+            color=discord.Color.blue(),
+        ).set_footer(text=f"✅已发送 | At {get_utc8_now_str()}")
+        for attempt in range(max_attempts):
+            try:
+                await thread.send(embed=embed, view=TrackNewThreadView())
+                return
+            except Forbidden as exc:
+                if exc.code != 40058 or attempt >= max_attempts - 1:
+                    raise
+                log.info(
+                    "帖子尚未就绪，等待重试 thread_id=%s attempt=%s",
+                    thread.id,
+                    attempt + 1,
+                    extra={"event": "track_notice_retry"},
+           )
+                await asyncio.sleep(attempt_delay)

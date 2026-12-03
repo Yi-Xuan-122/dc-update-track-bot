@@ -1,0 +1,367 @@
+"""工具运行时：本地/MCP 注册、授权、执行与结果归一。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from typing import Any, Callable, Mapping
+
+from src.chat.tool_src.custom_tool.DiscordTool import DiscordTool
+from src.chat.tool_src.custom_tool.WebPageContextTool import WebPageContextTool
+from src.chat.tool_src.custom_tool.searxng import SearxngTool
+from src.config import AppConfig, MCPSettings, ToolSettings, get_config, read_text
+from src.llm.types import ToolCall
+from src.mcp.client import MCPClientError
+from src.mcp.manager import MCPManager, MCPToolSpec
+from src.tools.models import (
+    Authority,
+    Effect,
+    ToolContext,
+    ToolDefinition,
+    ToolPolicy,
+    ToolResultRecord,
+    ToolRunOutput,
+    ToolSnapshot,
+    ToolStatus,
+)
+from src.tools.registry import ToolRegistrationError, ToolRegistry
+
+log = logging.getLogger(__name__)
+
+
+class ToolRuntime:
+    def __init__(
+        self,
+        tool_settings: ToolSettings,
+        mcp_settings: MCPSettings,
+        discord_tool: DiscordTool | None = None,
+        owns_discord_tool: bool = True,
+    ) -> None:
+        self.settings = tool_settings
+        self.mcp_settings = mcp_settings
+        self.registry = ToolRegistry(
+            schema_max_bytes=tool_settings.schema_max_bytes,
+            schema_max_depth=tool_settings.schema_max_depth,
+        )
+        self.discord_tool = discord_tool or DiscordTool()
+        self._owns_discord_tool = owns_discord_tool
+        self.mcp: MCPManager | None = None
+        self.on_mcp_state: Callable[[str, str], None] | None = None
+        self._semaphore = asyncio.Semaphore(tool_settings.global_concurrency)
+        self._pending = 0
+        self._pending_lock = asyncio.Lock()
+        self._started = False
+
+    def set_bot(self, bot: Any) -> None:
+        self.discord_tool.set_bot(bot)
+
+    def release_discord_tool(self) -> None:
+        self._owns_discord_tool = False
+
+    def claim_discord_tool(self) -> None:
+        self._owns_discord_tool = True
+
+    def configure(self, config: AppConfig | None = None) -> None:
+        cfg = config or get_config()
+        self.registry.remove_source("local:")
+        if not cfg.chat.enable_custom_tools:
+            return
+        self.registry.register_local(SearxngTool())
+        self.registry.register_local(WebPageContextTool())
+        self.registry.register_local(self.discord_tool)
+
+    async def start(self, bot: Any, config: AppConfig | None = None) -> None:
+        cfg = config or get_config()
+        self.settings = cfg.tools
+        self.mcp_settings = cfg.mcp
+        self.set_bot(bot)
+        self.configure(cfg)
+        if self.mcp_settings.enabled:
+            self.mcp = MCPManager(
+                self.mcp_settings,
+                self._on_mcp_tools,
+                self._on_mcp_state,
+            )
+            await self.mcp.start()
+        self._started = True
+
+    async def close(self) -> None:
+        if self.mcp is not None:
+            await self.mcp.close()
+            self.mcp = None
+        if self._owns_discord_tool:
+            await self.discord_tool.close()
+        self._started = False
+
+    async def reload_mcp(self, config: AppConfig) -> None:
+        self.settings = config.tools
+        self.mcp_settings = config.mcp
+        self.registry.remove_source("mcp:")
+        old = self.mcp
+        self.mcp = None
+        if old is not None:
+            await old.close()
+        self.configure(config)
+        if config.mcp.enabled:
+            self.mcp = MCPManager(
+                self.mcp_settings,
+                self._on_mcp_tools,
+                self._on_mcp_state,
+            )
+            await self.mcp.start()
+
+    def is_user_blacklisted(self, user_id: int) -> bool:
+        return self.discord_tool.is_user_blocked(user_id)
+
+    def visible(self, context: ToolContext, max_tools: int) -> tuple[ToolDefinition, ...]:
+        return self.registry.visible(context, max_tools)
+
+    def snapshot(self, context: ToolContext) -> ToolSnapshot:
+        return self.registry.snapshot(context)
+
+    def mcp_snapshot(self) -> dict[str, dict[str, Any]]:
+        return self.mcp.snapshot() if self.mcp is not None else {}
+
+    def custom_tools_prompt(
+        self, context: ToolContext, max_tools: int
+    ) -> str:
+        definitions = self.registry.visible(context, max_tools)
+        if not definitions:
+            return ""
+        schema = json.dumps(
+            {
+                "tools": [
+                    {
+                        "name": item.name,
+                        "description": item.description,
+                        "parameters": item.input_schema,
+                    }
+                    for item in definitions
+                ]
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        template = read_text(get_config().chat.custom_tool_prompt_file)
+        return f"<custom_tool_list>\n{schema}\n</custom_tool_list>\n{template}"
+
+    async def execute(
+        self,
+        call: ToolCall,
+        context: ToolContext,
+        snapshot: ToolSnapshot | None = None,
+    ) -> ToolResultRecord:
+        started = time.monotonic()
+        registration = self.registry.resolve(call.name)
+        if registration is None:
+            return _failure(call, ToolStatus.UNAVAILABLE, "tool_unregistered", started)
+        if snapshot is not None and not snapshot.allows(
+            call.name, registration.definition.version
+        ):
+            return _failure(call, ToolStatus.UNAVAILABLE, "tool_version_changed", started)
+        if not _authorized(registration.policy, context):
+            return _failure(call, ToolStatus.ACCESS_DENIED, "access_denied", started)
+        try:
+            encoded = json.dumps(call.arguments, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError):
+            return _failure(call, ToolStatus.INVALID_ARGUMENTS, "arguments_not_json", started)
+        if len(encoded) > self.settings.argument_max_bytes:
+            return _failure(call, ToolStatus.INVALID_ARGUMENTS, "arguments_too_large", started)
+        if any(str(key).startswith("_") for key in call.arguments):
+            return _failure(call, ToolStatus.INVALID_ARGUMENTS, "reserved_argument", started)
+        validation = self.registry.validate_arguments(registration, call.arguments)
+        if validation is not None:
+            return _failure(
+                call,
+                ToolStatus.INVALID_ARGUMENTS,
+                "schema_invalid",
+                started,
+                content=validation,
+            )
+        execution_id = uuid.uuid4().hex
+        if not await self._enter_pending():
+            return _failure(
+                call, ToolStatus.LIMIT_EXCEEDED, "tool_pending_limit", started
+            )
+        try:
+            try:
+                async with self._semaphore:
+                    async with asyncio.timeout(self.settings.timeout):
+                        output = await registration.handler(
+                            call.arguments, context
+                        )
+            except TimeoutError:
+                status = (
+                    ToolStatus.OUTCOME_UNKNOWN
+                    if registration.policy.effect is not Effect.READ_ONLY
+                    else ToolStatus.TIMEOUT
+                )
+                return _failure(
+                    call, status, "tool_timeout", started, execution_id
+                )
+            except asyncio.CancelledError:
+                return _failure(
+                    call, ToolStatus.CANCELLED, "cancelled", started, execution_id
+                )
+            except Exception as exc:
+                log.warning(
+                    "工具执行失败 tool=%s error=%s",
+                    call.name,
+                    type(exc).__name__,
+                    extra={"event": "tool_failed", "tool": call.name},
+                )
+                return _failure(
+                    call,
+                    ToolStatus.EXECUTION_ERROR,
+                    "tool_exception",
+                    started,
+                    execution_id,
+                )
+            content, truncated = _truncate(
+                output.content or "", self.settings.text_result_max_bytes
+            )
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=output.status,
+                content=content,
+                structured_content=output.structured,
+                error_code=output.error_code,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                truncated=truncated,
+                execution_id=execution_id,
+                images=output.images,
+            )
+        finally:
+            await self._leave_pending()
+
+    async def _enter_pending(self) -> bool:
+        async with self._pending_lock:
+            if self._pending >= self.settings.pending_tasks:
+                return False
+            self._pending += 1
+            return True
+
+    async def _leave_pending(self) -> None:
+        async with self._pending_lock:
+            self._pending = max(0, self._pending - 1)
+
+    def _on_mcp_state(self, server_id: str, state: Any) -> None:
+        if self.on_mcp_state is None:
+            return
+        self.on_mcp_state(server_id, getattr(state, "value", str(state)))
+
+    async def _on_mcp_tools(
+        self, server_id: str, tools: tuple[MCPToolSpec, ...]
+    ) -> None:
+        self.registry.remove_server(server_id)
+        for spec in tools:
+            async def handler(
+                arguments: Mapping[str, Any],
+                context: ToolContext,
+                _server_id: str = server_id,
+                _tool_name: str = spec.name,
+                _effect: Effect = spec.policy.effect,
+            ) -> ToolRunOutput:
+                if self.mcp is None:
+                    raise MCPClientError("MCP 管理器不可用")
+                try:
+                    output = await self.mcp.call(
+                        _server_id,
+                        _tool_name,
+                        dict(arguments),
+                        effect=_effect,
+                    )
+                except MCPClientError as exc:
+                    status = (
+                        ToolStatus.OUTCOME_UNKNOWN
+                        if exc.outcome_unknown
+                        else (
+                            ToolStatus.EXECUTION_ERROR
+                            if exc.permanent
+                            else ToolStatus.UNAVAILABLE
+                        )
+                    )
+                    return ToolRunOutput(
+                        content=exc.message,
+                        status=status,
+                        error_code="mcp_error",
+                    )
+                status = (
+                    ToolStatus.EXECUTION_ERROR
+                    if output.is_error
+                    else ToolStatus.SUCCESS
+                )
+                return ToolRunOutput(
+                    content=output.text,
+                    structured=output.structured,
+                    status=status,
+                    error_code="mcp_is_error" if output.is_error else None,
+                    images=output.images,
+                )
+
+            try:
+                self.registry.register_mcp(
+                    server_id=server_id,
+                    original_name=spec.name,
+                    description=spec.description,
+                    input_schema=spec.input_schema,
+                    policy=spec.policy,
+                    handler=handler,
+                    version=spec.version,
+                )
+            except ToolRegistrationError:
+                log.warning(
+                    "MCP 工具注册失败 server=%s tool=%s",
+                    server_id,
+                    spec.name,
+                    extra={"event": "mcp_tool_rejected"},
+                )
+
+
+def _authorized(policy: ToolPolicy, context: ToolContext) -> bool:
+    if not policy.enabled:
+        return False
+    if context.guild_id is None and not policy.allowed_in_dm:
+        return False
+    if policy.requires_admin and not context.is_admin:
+        return False
+    if policy.authority is Authority.CALLER_AUTHORITY and not context.is_admin:
+        if not policy.required_permissions:
+            return False
+        if not all(
+            permission in context.guild_permissions
+            for permission in policy.required_permissions
+        ):
+            return False
+    return True
+
+
+def _failure(
+    call: ToolCall,
+    status: ToolStatus,
+    code: str,
+    started: float,
+    execution_id: str = "",
+    content: str = "",
+) -> ToolResultRecord:
+    return ToolResultRecord(
+        call_id=call.id,
+        name=call.name,
+        status=status,
+        content=content or f"Error: {code}",
+        error_code=code,
+        duration_ms=int((time.monotonic() - started) * 1000),
+        execution_id=execution_id,
+    )
+
+
+def _truncate(text: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return truncated + "\n...[truncated]", True

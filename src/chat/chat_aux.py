@@ -3,22 +3,47 @@ import datetime
 import logging
 import discord
 import random
-from src.config import IMG_VIEW, UTC_ZONE
+from dataclasses import replace
+from src.config import get_config
+from src.llm.types import ContentPart, ImagePart, Message, Role, TextPart
 from src.summary.summary_aux import convert_to_local_timezone
 
 log = logging.getLogger(__name__)
 
 # 定义回调函数类型别名
-PostProcessing = Callable[[str, Optional[List[str]], Optional[Dict[str, Any]]], Any]
+PostProcessing = Callable[..., Any]
+
+
+async def chat_prompt_callback(
+    text: str,
+    img_urls: Optional[List[str]] = None,
+    main_prompt: Optional[List[Message]] = None,
+) -> List[Message]:
+    messages: List[Message] = list(main_prompt or [])
+    parts: List[ContentPart] = []
+    if text:
+        parts.append(TextPart(text))
+    for url in img_urls or []:
+        parts.append(ImagePart(url=url))
+    if not parts:
+        return messages
+    if messages and messages[-1].role is Role.USER:
+        messages[-1] = replace(
+            messages[-1], parts=messages[-1].parts + tuple(parts)
+        )
+    else:
+        messages.append(Message(role=Role.USER, parts=tuple(parts)))
+    return messages
 
 class ChatHistoryTemplate:
-    def __init__(self, bot_user: discord.User, admin_ids: Set[int] = None):
+    def __init__(self, bot_user: discord.User, admin_ids: Optional[Set[int]] = None):
         """
         初始化聊天记录处理器。
         Seed 在此处生成，确保整个会话（无论分多少页）使用同一个随机种子。
         """
         self.bot_user = bot_user
         self.admin_ids = admin_ids or set()
+        self.image_view = get_config().chat.image_view
         
         # --- 状态持久化 ---
         self.seed: int = random.randint(100000, 999999)
@@ -103,7 +128,7 @@ class ChatHistoryTemplate:
             if self._is_visual_attachment(attachment):
                 image_counter += 1
                 text_lines.append(f"[{context_label}图片#{image_counter}: {filename}]")
-                if IMG_VIEW and url:
+                if self.image_view and url:
                     image_urls.append(url)
             else:
                 type_suffix = "" if content_type == "unknown" else f" ({content_type})"
@@ -157,7 +182,7 @@ class ChatHistoryTemplate:
                 if image_url:
                     image_counter += 1
                     text_lines.append(f"[{context_label}#{index} {image_kind}图片#{image_counter}]")
-                    if IMG_VIEW:
+                    if self.image_view:
                         image_urls.append(image_url)
         return text_lines, image_urls, image_counter
 
@@ -236,7 +261,7 @@ class ChatHistoryTemplate:
         messages: List[discord.Message], 
         post_processing_callback: PostProcessing,
         main_prompt: Any = None,
-        members_ids: Set[int] = None
+        members_ids: Optional[Set[int]] = None
     ) -> Any:
         """
         核心处理函数。
@@ -330,9 +355,10 @@ class ChatHistoryTemplate:
             supplemental_lines.extend(embed_lines)
             img_urls.extend(embed_urls)
 
-            if hasattr(items, 'snapshots') and items.snapshots:
+            snapshots = getattr(items, "snapshots", None)
+            if snapshots:
                 forwarded_lines, forwarded_urls, image_counter = self._collect_forwarded_context(
-                    snapshots=items.snapshots,
+                    snapshots=snapshots,
                     image_counter=image_counter
                 )
                 supplemental_lines.extend(forwarded_lines)
@@ -363,7 +389,7 @@ class ChatHistoryTemplate:
         return main_prompt
 
     async def finalize_prompt(self, main_prompt: Any, post_processing_callback: PostProcessing) -> Any:
-        current_time_str = convert_to_local_timezone(datetime.datetime.now(UTC_ZONE)) if self.last_timestamp is None else convert_to_local_timezone(self.last_timestamp)
+        current_time_str = convert_to_local_timezone(datetime.datetime.now(datetime.timezone.utc)) if self.last_timestamp is None else convert_to_local_timezone(self.last_timestamp)
         
         member_list_parts = [
             f"\n[System Seed:{self.seed}:当前记录结束时间:{current_time_str}]",

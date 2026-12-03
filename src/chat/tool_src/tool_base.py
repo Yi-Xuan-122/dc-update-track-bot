@@ -1,7 +1,19 @@
 from abc import ABC, abstractmethod
-from typing import Dict, Any
-import re
-import json
+from typing import Dict, Any, List
+
+
+def normalize_json_schema(value: Any) -> Any:
+    if isinstance(value, dict):
+        result: Dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "type" and isinstance(item, str):
+                result[key] = item.lower()
+            else:
+                result[key] = normalize_json_schema(item)
+        return result
+    if isinstance(value, list):
+        return [normalize_json_schema(item) for item in value]
+    return value
 
 class BaseTool(ABC):
     @property
@@ -22,103 +34,49 @@ class BaseTool(ABC):
         """JSON Schema 格式的参数定义"""
         pass
 
+    @property
+    def required_parameters(self) -> List[str]:
+        return []
+
+    @property
+    def authority(self) -> str:
+        return "AGENT_AUTHORITY"
+
+    @property
+    def effect(self) -> str:
+        return "READ_ONLY"
+
+    @property
+    def allowed_in_dm(self) -> bool:
+        return True
+
+    @property
+    def requires_admin(self) -> bool:
+        return False
+
+    @property
+    def required_permissions(self) -> List[str]:
+        return []
+
     @abstractmethod
     async def execute(self, **kwargs) -> str:
         """执行逻辑"""
         pass
 
-    def to_gemini_schema(self) -> Dict[str, Any]:
-        """转换为 Gemini 格式的声明"""
+    def to_declaration(self) -> Dict[str, Any]:
+        """Return a standard JSON Schema declaration for all providers."""
         return {
             "name": self.name,
             "description": self.description,
-            "parameters": {
-                "type": "OBJECT",
-                "properties": self.parameters,
-                "required": list(self.parameters.keys())
-            }
+            "parameters": normalize_json_schema(
+                {
+                    "type": "object",
+                    "properties": self.parameters,
+                    "required": list(self.required_parameters),
+                }
+            ),
         }
     
-class ToolLexer:
-    def __init__(self, text):
-        self.text = text
-        self.pos = 0
-        self.tokens = []
-
-    def tokenize(self):
-        while self.pos < len(self.text):
-            char = self.text[self.pos]
-            if char.isspace() or char == ',':
-                self.pos += 1
-            elif char == '=':
-                self.tokens.append(('EQUALS', '='))
-                self.pos += 1
-            elif char == '[':
-                self.tokens.append(('LBRACKET', '['))
-                self.pos += 1
-            elif char == ']':
-                self.tokens.append(('RBRACKET', ']'))
-                self.pos += 1
-            elif char == '"':
-                self.tokens.append(('STRING', self.read_string()))
-            elif char.isdigit() or char == '-': # 处理数字（包括负数）
-                self.tokens.append(('NUMBER', self.read_number()))
-            elif char.isalpha() or char == '_': # 处理标识符和布尔值
-                ident = self.read_identifier()
-                if ident.lower() == 'true':
-                    self.tokens.append(('BOOLEAN', True))
-                elif ident.lower() == 'false':
-                    self.tokens.append(('BOOLEAN', False))
-                else:
-                    self.tokens.append(('IDENTIFIER', ident))
-            else:
-                self.pos += 1 # 忽略未知字符
-        return self.tokens
-
-    def read_number(self):
-        start = self.pos
-        if self.text[self.pos] == '-': self.pos += 1
-        has_dot = False
-        while self.pos < len(self.text):
-            char = self.text[self.pos]
-            if char == '.':
-                if has_dot: break
-                has_dot = True
-            elif not char.isdigit():
-                break
-            self.pos += 1
-        val_str = self.text[start:self.pos]
-        # 处理只有 "-" 的异常情况
-        if val_str == '-': return 0 
-        return float(val_str) if has_dot else int(val_str)
-
-    def read_string(self):
-        result = ""
-        self.pos += 1 # 跳过开头的引号
-        while self.pos < len(self.text):
-            char = self.text[self.pos]
-            if char == '\\' and self.pos + 1 < len(self.text):
-                # 简单的转义处理
-                next_char = self.text[self.pos+1]
-                if next_char == '"': result += '"'
-                elif next_char == 'n': result += '\n'
-                elif next_char == '\\': result += '\\'
-                else: result += next_char
-                self.pos += 2
-            elif char == '"':
-                self.pos += 1
-                return result
-            else:
-                result += char
-                self.pos += 1
-        return result
-
-    def read_identifier(self):
-        start = self.pos
-        while self.pos < len(self.text) and (self.text[self.pos].isalnum() or self.text[self.pos] == '_'):
-            self.pos += 1
-        return self.text[start:self.pos]
-
 # ToolLexer: 词法分析器
 class ToolLexer:
     def __init__(self, text):

@@ -1,0 +1,217 @@
+"""LLM Service：图片解析、重试、流式聚合与统一响应。"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import logging
+from typing import AsyncIterator
+
+from src.config import LLMSettings
+from src.llm.media import MediaService
+from src.llm.providers import create_provider
+from src.llm.transport import Transport, TransportConfig
+from src.llm.types import (
+    FinishReason,
+    ImagePart,
+    LLMDelta,
+    LLMError,
+    LLMProtocolError,
+    LLMRequest,
+    LLMResponse,
+    Message,
+    ToolCallAccumulator,
+    Usage,
+    assistant_message,
+)
+
+log = logging.getLogger(__name__)
+_MAX_ATTEMPTS = 3
+_MAX_BACKOFF = 30.0
+
+
+class LLMService:
+    def __init__(
+        self,
+        settings: LLMSettings,
+        *,
+        transport: Transport | None = None,
+        media: MediaService | None = None,
+        transport_config: TransportConfig | None = None,
+    ) -> None:
+        self.settings = settings
+        self.transport = transport or Transport(transport_config)
+        self.media = media
+        self.provider = create_provider(settings, self.transport)
+        self._owns_transport = transport is None
+        self._active = 0
+        self._closed = False
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    async def _enter(self) -> None:
+        if self._closed:
+            raise LLMError(
+                "LLM Service 已关闭", category="closed", retryable=False
+            )
+        self._active += 1
+        self._idle.clear()
+
+    async def _leave(self) -> None:
+        self._active = max(0, self._active - 1)
+        if self._active == 0:
+            self._idle.set()
+
+    async def complete(
+        self, request: LLMRequest, *, attempts: int | None = None
+    ) -> LLMResponse:
+        await self._enter()
+        try:
+            return await self._complete_inner(request, attempts)
+        finally:
+            await self._leave()
+
+    async def _complete_inner(
+        self, request: LLMRequest, attempts: int | None = None
+    ) -> LLMResponse:
+        request.validate()
+        resolved = await self._resolve_images(request)
+        if request.stream or self.settings.stream:
+            return await self._complete_stream(resolved)
+        max_attempts = max(1, attempts or _MAX_ATTEMPTS)
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                response = await self.provider.complete(resolved)
+                if response.finish_reason is FinishReason.UNKNOWN:
+                    raise LLMProtocolError("LLM 响应缺少可识别的结束原因")
+                return response
+            except asyncio.CancelledError:
+                raise
+            except LLMError as exc:
+                if not exc.retryable or attempt >= max_attempts:
+                    raise
+                delay = _delay(exc, attempt)
+                log.warning(
+                    "LLM 请求失败，准备重试 attempt=%s delay=%.2f category=%s",
+                    attempt,
+                    delay,
+                    exc.category,
+                    extra={"event": "llm_retry"},
+                )
+                await asyncio.sleep(delay)
+
+    async def stream(self, request: LLMRequest) -> AsyncIterator[LLMDelta]:
+        await self._enter()
+        try:
+            async for delta in self._stream_inner(request):
+                yield delta
+        finally:
+            await self._leave()
+
+    async def _stream_inner(self, request: LLMRequest) -> AsyncIterator[LLMDelta]:
+        request.validate()
+        resolved = await self._resolve_images(request)
+        attempt = 0
+        while True:
+            attempt += 1
+            emitted = False
+            try:
+                async for delta in self.provider.stream(resolved):
+                    emitted = True
+                    yield delta
+                return
+            except asyncio.CancelledError:
+                raise
+            except LLMError as exc:
+                if emitted or not exc.retryable or attempt >= _MAX_ATTEMPTS:
+                    raise
+                await asyncio.sleep(_delay(exc, attempt))
+
+    async def _complete_stream(self, request: LLMRequest) -> LLMResponse:
+        text_parts: list[str] = []
+        usage = Usage()
+        finish = FinishReason.UNKNOWN
+        accumulator = ToolCallAccumulator()
+        async for delta in self.provider.stream(request):
+            if delta.text:
+                text_parts.append(delta.text)
+            if delta.tool_call is not None:
+                accumulator.apply(delta.tool_call)
+            if delta.usage is not None:
+                usage = usage.merged(delta.usage)
+            if delta.finish_reason is not None:
+                finish = delta.finish_reason
+        if finish is FinishReason.UNKNOWN:
+            raise LLMProtocolError("流式响应未正常结束")
+        if (
+            usage.total_tokens is None
+            and usage.input_tokens is not None
+            and usage.output_tokens is not None
+        ):
+            usage = dataclasses.replace(
+                usage, total_tokens=usage.input_tokens + usage.output_tokens
+            )
+        calls = accumulator.build()
+        if calls and finish is FinishReason.COMPLETED:
+            finish = FinishReason.TOOL_CALLS
+        if finish is FinishReason.TOOL_CALLS and not calls:
+            raise LLMProtocolError("流式响应声明工具调用但缺少工具数据")
+        text = "".join(text_parts)
+        return LLMResponse(
+            text=text,
+            tool_calls=calls,
+            finish_reason=finish,
+            usage=usage,
+            assistant=assistant_message(text, calls),
+            native={},
+        )
+
+    async def _resolve_images(self, request: LLMRequest) -> LLMRequest:
+        if self.media is None:
+            return request
+        messages: list[Message] = []
+        total_bytes = 0
+        for message in request.messages:
+            parts: list = []
+            for part in message.parts:
+                if isinstance(part, ImagePart) and part.url and part.data is None:
+                    blob = await self.media.fetch(part.url)
+                    total_bytes += len(blob.data)
+                    if total_bytes > self.media.settings.max_agent_bytes:
+                        raise LLMProtocolError("单次请求图片总量超过上限")
+                    parts.append(
+                        ImagePart(data=blob.data, mime_type=blob.mime_type)
+                    )
+                else:
+                    parts.append(part)
+            messages.append(
+                Message(
+                    role=message.role,
+                    parts=tuple(parts),
+                    native=message.native,
+                )
+            )
+        return dataclasses.replace(request, messages=tuple(messages))
+
+    async def close(self, timeout: float = 30.0) -> None:
+        self._closed = True
+        if self._active:
+            try:
+                await asyncio.wait_for(self._idle.wait(), timeout=timeout)
+            except TimeoutError:
+                log.warning(
+                    "LLM Service 关闭等待超时",
+                    extra={"event": "llm_close_timeout", "active": self._active},
+                )
+        if self._owns_transport:
+            await self.transport.close()
+        if self.media is not None:
+            await self.media.close()
+
+
+def _delay(error: LLMError, attempt: int) -> float:
+    if error.retry_after is not None:
+        return min(max(0.0, error.retry_after), _MAX_BACKOFF)
+    return min(2.0 ** (attempt - 1), _MAX_BACKOFF)

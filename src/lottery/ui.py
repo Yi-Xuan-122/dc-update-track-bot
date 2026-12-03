@@ -1,10 +1,9 @@
 from __future__ import annotations
-import asyncio
 import datetime
 import logging
 import json
 from collections import Counter
-from typing import List, Optional
+from typing import Any, List, Optional
 import discord
 from discord import ui
 from src.lottery.models import (
@@ -89,7 +88,7 @@ class PrizeModal(ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            bot = interaction.client
+            bot: Any = interaction.client
             raw_text = self.prize_input.value
             lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
             if not lines:
@@ -153,7 +152,7 @@ class PrizeBulkDeleteModal(ui.Modal):
         self.add_item(self.prize_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        bot = interaction.client
+        bot: Any = interaction.client
         try:
             lines = [line.strip() for line in self.prize_input.value.splitlines() if line.strip()]
             if not lines:
@@ -225,7 +224,7 @@ class LotteryEditModal(ui.Modal):
         self.add_item(self.draw_time_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        bot = interaction.client
+        bot: Any = interaction.client
         try:
             min_join_days = int(self.join_days_input.value)
             winners_count = int(self.winners_input.value)
@@ -291,7 +290,7 @@ class PrizeDeleteSelect(ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         prize_id = int(self.values[0])
-        bot = interaction.client
+        bot: Any = interaction.client
         await lottery_db.delete_prize(bot.db_pool, prize_id, self.lottery_id)
         await interaction.response.send_message("✅ 奖品已删除。", ephemeral=True)
         prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
@@ -313,7 +312,7 @@ class PrizeManageView(ui.View):
 
     @ui.button(label="批量删除", style=discord.ButtonStyle.secondary)
     async def bulk_delete_prize(self, interaction: discord.Interaction, button: ui.Button):
-        bot = interaction.client
+        bot: Any = interaction.client
         prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
         if not prizes:
             await interaction.response.send_message("⚠️ 当前没有奖品可删除。", ephemeral=True)
@@ -322,7 +321,7 @@ class PrizeManageView(ui.View):
 
     @ui.button(label="删除奖品", style=discord.ButtonStyle.danger)
     async def delete_prize(self, interaction: discord.Interaction, button: ui.Button):
-        bot = interaction.client
+        bot: Any = interaction.client
         prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
         if not prizes:
             await interaction.response.send_message("⚠️ 当前没有奖品可删除。", ephemeral=True)
@@ -332,7 +331,7 @@ class PrizeManageView(ui.View):
 
     @ui.button(label="刷新", style=discord.ButtonStyle.primary)
     async def refresh_prizes(self, interaction: discord.Interaction, button: ui.Button):
-        bot = interaction.client
+        bot: Any = interaction.client
         lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
         prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
         prize_hosting_enabled = bool(lottery.get("prize_hosting_enabled")) if lottery else False
@@ -387,7 +386,7 @@ class LotteryPreviewView(ui.View):
 
     @ui.button(label="管理奖品", style=discord.ButtonStyle.primary)
     async def manage_prizes(self, interaction: discord.Interaction, button: ui.Button):
-        bot = interaction.client
+        bot: Any = interaction.client
         lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
         prizes = await lottery_db.list_prizes(bot.db_pool, self.lottery_id)
         prize_hosting_enabled = bool(lottery.get("prize_hosting_enabled")) if lottery else False
@@ -397,7 +396,7 @@ class LotteryPreviewView(ui.View):
 
     @ui.button(label="启动抽奖", style=discord.ButtonStyle.success)
     async def activate_lottery(self, interaction: discord.Interaction, button: ui.Button):
-        bot = interaction.client
+        bot: Any = interaction.client
         lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
         if not lottery:
             await interaction.response.send_message("❌ 抽奖不存在。", ephemeral=True)
@@ -419,8 +418,14 @@ class LotteryPreviewView(ui.View):
         if lottery.get("draw_type") == DrawTimeType.DURATION.value:
             draw_time_notice = f"相对开奖时长将以第一次执行 /lottery 开始 lottery_id:{self.lottery_id} 的时间为准。"
         else:
+            draw_time = lottery.get('draw_time')
+            draw_time_text = (
+                format_lottery_draw_time(draw_time)
+                if isinstance(draw_time, datetime.datetime)
+                else "未知时间"
+            )
             draw_time_notice = (
-                f"请在 {format_lottery_draw_time(lottery.get('draw_time'))} 前执行 "
+                f"请在 {draw_time_text} 前执行 "
                 f"/lottery 开始 lottery_id:{self.lottery_id}。"
             )
         await interaction.response.send_message(
@@ -430,7 +435,7 @@ class LotteryPreviewView(ui.View):
 
     @ui.button(label="修改配置", style=discord.ButtonStyle.secondary)
     async def edit_lottery(self, interaction: discord.Interaction, button: ui.Button):
-        bot = interaction.client
+        bot: Any = interaction.client
         lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
         if not lottery:
             await interaction.response.send_message("❌ 抽奖不存在。", ephemeral=True)
@@ -445,7 +450,7 @@ class LotteryPreviewView(ui.View):
 
     @ui.button(label="关闭抽奖", style=discord.ButtonStyle.danger)
     async def cancel_lottery(self, interaction: discord.Interaction, button: ui.Button):
-        bot = interaction.client
+        bot: Any = interaction.client
         lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
         if not lottery:
             await interaction.response.send_message("❌ 抽奖不存在。", ephemeral=True)
@@ -474,7 +479,7 @@ class QuizAnswerSelect(ui.Select):
         self.question = question
 
     async def callback(self, interaction: discord.Interaction):
-        bot = interaction.client
+        bot: Any = interaction.client
         await interaction.response.defer(ephemeral=True)
         lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
         if not lottery:
@@ -526,7 +531,7 @@ class JoinLotteryButton(ui.Button):
         self.lottery_id = lottery_id
 
     async def callback(self, interaction: discord.Interaction):
-        bot = interaction.client
+        bot: Any = interaction.client
         await interaction.response.defer(ephemeral=True)
         lottery = await lottery_db.get_lottery(bot.db_pool, self.lottery_id)
         if not lottery:

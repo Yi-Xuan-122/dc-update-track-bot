@@ -7,13 +7,10 @@ import os
 import psutil
 import aiomysql
 import asyncio 
-from src import config
-from src.config import get_utc8_now_str
+from src.config import get_config, get_utc8_now_str
 from src.track.track_ui import SubscriptionView, UserPanel , PermissionManageView
 from src.track.db import check_and_create_user
-from typing import TYPE_CHECKING
-if TYPE_CHECKING:
-    from src.bot_app import MyBot
+from typing import Any
 import logging
 log = logging.getLogger(__name__)
 # --- 指令注册函数 ---
@@ -31,7 +28,7 @@ def setup_commands(tree: app_commands.CommandTree, guild: discord.Object, includ
 
 async def is_admin_user(interaction: Interaction) -> bool:
     bot = interaction.client
-    if interaction.user.id in getattr(bot, "ADMIN_IDS", config.ADMIN_IDS):
+    if interaction.user.id in getattr(bot, "ADMIN_IDS", get_config().bot.admin_ids):
         return True
 
     if isinstance(bot, commands.Bot):
@@ -56,7 +53,7 @@ class CommandGroup_bot(app_commands.Group): #查询BOT运行状态command
         if not await is_admin_user(interaction):
             await send_admin_denied_message(interaction)
             return
-        bot: "MyBot" = interaction.client
+        bot: Any = interaction.client
         mem = psutil.virtual_memory()   
         mem_total = mem.total / (1024*1024)
         mem_available = mem.available / (1024*1024)
@@ -96,7 +93,7 @@ async def reload_bot_settings(interaction: discord.Interaction):
         await send_admin_denied_message(interaction)
         return
 
-    bot: "MyBot" = interaction.client
+    bot: Any = interaction.client
     await interaction.response.defer(ephemeral=True)
 
     try:
@@ -130,7 +127,7 @@ async def reload_bot_settings(interaction: discord.Interaction):
 
 @app_commands.command(name="创建更新推流", description="为一个帖子开启更新订阅功能")
 async def create_update_feed(interaction: discord.Interaction):
-    bot: "MyBot" = interaction.client
+    bot: Any = interaction.client
     if not isinstance(interaction.channel, discord.Thread) or interaction.channel.parent_id not in bot.ALLOWED_CHANNELS:
         await interaction.response.send_message("❌ 此指令只能在指定的论坛频道的帖子中使用。", ephemeral=True)
         return
@@ -150,7 +147,11 @@ async def create_update_feed(interaction: discord.Interaction):
     try:
         await check_and_create_user(bot.db_pool, thread_owner.id)
         thread_id = thread_channel.id
-        guild_id = interaction.guild.id
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("❌ 无法获取服务器信息。", ephemeral=True)
+            return
+        guild_id = guild.id
         async with bot.db_pool.acquire() as conn:
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 await cursor.execute("SELECT EXISTS(SELECT 1 FROM managed_threads WHERE thread_id = %s) AS select_result;", (thread_id,))
@@ -197,7 +198,7 @@ async def create_update_feed(interaction: discord.Interaction):
 
 @app_commands.command(name="查看订阅入口",description="查看当前帖子的订阅入口")
 async def review_subscription(interaction: discord.Interaction):
-    bot: "MyBot" = interaction.client
+    bot: Any = interaction.client
     if not isinstance(interaction.channel, discord.Thread) or interaction.channel.parent_id not in bot.ALLOWED_CHANNELS:
         await interaction.response.send_message("❌ 此指令只能在指定的论坛频道的帖子中使用。", ephemeral=True)
         return
@@ -213,7 +214,7 @@ async def review_subscription(interaction: discord.Interaction):
                 await cursor.execute("SELECT EXISTS(SELECT 1 FROM managed_threads WHERE thread_id = %s) AS select_result;", (interaction.channel.id,))
                 result = await cursor.fetchone()
                 if result and result['select_result'] == 0:
-                    await interaction.followup.send(f"❌ Error : 该帖子未启用更新推流，请联系帖主",ephemeral=True)
+                    await interaction.followup.send("❌ Error : 该帖子未启用更新推流，请联系帖主",ephemeral=True)
                 else :
                     url_sql = """
                         SELECT
@@ -226,7 +227,9 @@ async def review_subscription(interaction: discord.Interaction):
                     await cursor.execute(url_sql, (interaction.channel.id,))
                     result_1 = await cursor.fetchone()
                     if result_1['last_update_url'] == "NULL":
-                        url = f"https://discord.com/channels/{interaction.guild.id}/{interaction.channel.id}/0"
+                        channel_id = interaction.channel.id if interaction.channel else 0
+                        guild_id = interaction.guild.id if interaction.guild else 0
+                        url = f"https://discord.com/channels/{guild_id}/{channel_id}/0"
                         text = f"目前帖子还没有最新的订阅\n你可以在这里看到首楼->{url}"
                         embed = discord.Embed(title=bot.EMBED_TITLE,description=text,color=discord.Color.blue())
                         await interaction.followup.send(embed=embed,view=SubscriptionView(),ephemeral=True)
@@ -259,7 +262,7 @@ async def review_subscription(interaction: discord.Interaction):
 
 @app_commands.command(name="控制面板",description="在Bot的私信以及公屏均可调用~")
 async def manage_subscription_panel(interaction: discord.Interaction):
-    bot: "MyBot" = interaction.client
+    bot: Any = interaction.client
     user = interaction.user
     
     await check_and_create_user(bot.db_pool, user.id)
@@ -332,7 +335,7 @@ async def manage_subscription_panel(interaction: discord.Interaction):
     ]
 )
 async def update_feed(interaction: discord.Interaction, update_type: app_commands.Choice[str], url: str, message: str="无"):
-    bot: "MyBot" = interaction.client
+    bot: Any = interaction.client
     guild_id = interaction.guild.id if interaction.guild else bot.TARGET_GUILD_ID
     valid_url = f"https://discord.com/channels/{guild_id}/"
     user = interaction.user
@@ -455,7 +458,7 @@ async def update_feed(interaction: discord.Interaction, update_type: app_command
             ghosted_message = await thread.send(mention_string)
             await ghosted_message.delete()
         except discord.Forbidden:
-            logging.error(f"无法发送幽灵提及消息，可能是权限不足。")
+            logging.error("无法发送幽灵提及消息，可能是权限不足。")
             update_embed.color = discord.Color.red()
             update_embed.description = "无法发送提及通知，请检查机器人权限。"
             await response_message.edit(embed=update_embed)
@@ -477,7 +480,7 @@ async def update_feed(interaction: discord.Interaction, update_type: app_command
 
 @app_commands.command(name="管理当前帖子权限组",description="管理当前帖子可用更新推流的权限组")
 async def manage_permission(interaction: discord.Interaction):
-    bot: "MyBot" = interaction.client
+    bot: Any = interaction.client
     if not isinstance(interaction.channel, discord.Thread) or interaction.channel.parent_id not in bot.ALLOWED_CHANNELS:
         await interaction.response.send_message("❌ 此指令只能在指定的论坛频道的帖子中使用。", ephemeral=True)
         return

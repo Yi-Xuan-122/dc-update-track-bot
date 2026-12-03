@@ -1,6 +1,11 @@
-discord.py>=2.3.2
+discord.py>=2.6.4
 python-dotenv>=1.0.0
-google-genai>=1.24.0
-aiomysql>=0.2.0
-psutil
-trafilatura
+aiomysql>=0.3.2
+httpx>=0.28.1
+psutil>=7.2.2
+trafilatura>=2.0.0
+
+mcp==2.3.0
+jsonschema==4.26.0
+
+Pillow>=11.0.0

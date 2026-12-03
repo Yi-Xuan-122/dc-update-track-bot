@@ -1,7 +1,8 @@
 import httpx
+import json
 import logging
 from src.chat.tool_src.tool_base import BaseTool
-from src.chat.chat_env import SEARXNG_URL
+from src.config import get_config
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +61,10 @@ class SearxngTool(BaseTool):
             }
         }
 
+    @property
+    def required_parameters(self):
+        return ["query"]
+
     async def execute(
         self,
         query: str,
@@ -68,7 +73,12 @@ class SearxngTool(BaseTool):
         max_results: int = 10,
         **kwargs
     ) -> dict:
-        log.info(f"SearXNG search: {query}")
+        log.info(
+            "SearXNG search query_len=%s engines=%s",
+            len(query),
+            engines,
+            extra={"event": "searxng_search"},
+        )
 
         # ---------- 参数兜底 ----------
         max_results = max(5, min(max_results, 20))
@@ -92,10 +102,23 @@ class SearxngTool(BaseTool):
             params["time_range"] = time_range
 
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.get(f"{SEARXNG_URL}/search", params=params)
-                resp.raise_for_status()
-                data = resp.json()
+            base_url = get_config().chat.searxng_url.strip()
+            if not base_url:
+                return {"error": "SEARXNG_URL 未配置", "results": []}
+            async with httpx.AsyncClient(
+                timeout=15.0, follow_redirects=False, trust_env=False
+            ) as client:
+                async with client.stream(
+                    "GET", f"{base_url}/search", params=params
+                ) as resp:
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"status={resp.status_code}")
+                    body = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > 4 * 1024 * 1024:
+                            raise RuntimeError("response_too_large")
+                    data = json.loads(bytes(body).decode("utf-8"))
 
         except Exception as e:
             log.error(f"SearXNG error: {e}")
@@ -110,9 +133,6 @@ class SearxngTool(BaseTool):
                 "query": query,
                 "results": []
             }
-        logging.debug(f"tool_result:\n{raw_results}")
-
-        # ---------- 结果压缩 ----------
         compact_results = []
         for item in raw_results:
             if len(compact_results) >= max_results:

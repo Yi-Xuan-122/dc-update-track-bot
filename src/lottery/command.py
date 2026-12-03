@@ -2,10 +2,10 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-from typing import Optional
+from typing import Any, Optional
 import discord
 from discord import app_commands
-from src import config
+from src.config import UTC_PLUS_8, get_config
 from src.lottery.models import (
     LotteryConfig,
     LotteryConfigError,
@@ -24,7 +24,6 @@ from src.lottery.ui import LotteryPreviewView, JoinLotteryView, QuizAnswerView, 
 
 log = logging.getLogger(__name__)
 
-DEFAULT_ROLE_ID = config.LOTTERY_DEFAULT_ROLE_ID
 MAX_PREVIEW_QUEUE = 10
 
 
@@ -72,7 +71,7 @@ async def create_lottery(
     random_mode: str = "true",
 ):
     await interaction.response.defer(ephemeral=True)
-    bot = interaction.client
+    bot: Any = interaction.client
 
     try:
         queue_count = await lottery_db.get_preview_queue_count(bot.db_pool)
@@ -84,7 +83,7 @@ async def create_lottery(
             await interaction.followup.send("⚠️ 你已有一个抽奖预览在配置中，请先完成或等待过期。", ephemeral=True)
             return
 
-        role_ids = parse_role_ids(required_roles, DEFAULT_ROLE_ID)
+        role_ids = parse_role_ids(required_roles, get_config().lottery.default_role_id)
         draw_type, draw_time, draw_duration_minutes = parse_draw_time(draw_after_minutes, draw_at)
         mode = ParticipationMode.QUIZ if participation_mode.lower() == "quiz" else ParticipationMode.OPEN
         mode_value = RandomMode.TRUE if random_mode.lower() == "true" else RandomMode.PSEUDO
@@ -106,7 +105,7 @@ async def create_lottery(
         return
 
     lottery_id = interaction.id
-    preview_expires_at = datetime.datetime.now(config.UTC_PLUS_8) + datetime.timedelta(hours=1)
+    preview_expires_at = datetime.datetime.now(UTC_PLUS_8) + datetime.timedelta(hours=1)
     question_payload = None
     if config_data.participation_mode == ParticipationMode.QUIZ:
         try:
@@ -184,7 +183,7 @@ async def create_lottery(
 @app_commands.describe(lottery_id="抽奖ID(创建时的交互ID)")
 async def publish_lottery(interaction: discord.Interaction, lottery_id: str):
     await interaction.response.defer(ephemeral=True)
-    bot = interaction.client
+    bot: Any = interaction.client
     try:
         lottery_id_int = int(lottery_id)
     except ValueError:
@@ -218,11 +217,17 @@ async def publish_lottery(interaction: discord.Interaction, lottery_id: str):
 
     draw_type = lottery.get("draw_type")
     original_draw_time = lottery.get("draw_time")
+    if not isinstance(original_draw_time, datetime.datetime):
+        await interaction.followup.send(
+            "❌ 抽奖开奖时间配置缺失，请重新编辑后再试。",
+            ephemeral=True,
+        )
+        return
     actual_draw_time = original_draw_time
     activated_now = False
 
     if lottery.get("status") == "preview":
-        now = datetime.datetime.now(config.UTC_PLUS_8)
+        now = datetime.datetime.now(UTC_PLUS_8)
         if draw_type == DrawTimeType.DURATION.value:
             draw_duration_minutes = lottery.get("draw_duration_minutes")
             if draw_duration_minutes is None:
@@ -262,7 +267,10 @@ async def publish_lottery(interaction: discord.Interaction, lottery_id: str):
         view = JoinLotteryView(lottery_id_int)
 
     try:
-        await interaction.channel.send(embed=embed, view=view)
+        channel: Any = interaction.channel
+        if channel is None or not hasattr(channel, "send"):
+            raise RuntimeError("当前频道不支持发送消息")
+        await channel.send(embed=embed, view=view)
     except Exception:
         if activated_now:
             try:
@@ -291,7 +299,7 @@ async def publish_lottery(interaction: discord.Interaction, lottery_id: str):
 @lottery_group.command(name="管理", description="查看并管理当前抽奖预览")
 async def manage_lottery(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    bot = interaction.client
+    bot: Any = interaction.client
     preview = await lottery_db.get_preview_by_creator(bot.db_pool, interaction.user.id)
     if not preview:
         await interaction.followup.send("⚠️ 你当前没有在配置中的抽奖。", ephemeral=True)
@@ -316,7 +324,7 @@ async def manage_lottery(interaction: discord.Interaction):
         name="开奖时间",
         value=build_draw_time_preview_text(
             lottery.get("draw_type", DrawTimeType.FIXED.value),
-            lottery.get("draw_time"),
+            lottery.get("draw_time") or datetime.datetime.now(UTC_PLUS_8),
             lottery.get("draw_duration_minutes"),
         ),
         inline=False,
@@ -330,4 +338,4 @@ async def manage_lottery(interaction: discord.Interaction):
         answer_text = question_payload.get("answer", "")
         if answer_text:
             embed.add_field(name="正确答案", value=answer_text, inline=False)
-    await interaction.followup.send(embed=embed, view=LotteryPreviewView(lottery.get("lottery_id")), ephemeral=True)
+    await interaction.followup.send(embed=embed, view=LotteryPreviewView(int(lottery.get("lottery_id", 0))), ephemeral=True)

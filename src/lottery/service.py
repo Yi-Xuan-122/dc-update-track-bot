@@ -8,9 +8,9 @@ import re
 from typing import Any, Dict, List, Optional
 import httpx
 import discord
-from src.lottery.models import LotteryConfig, LotteryConfigError, ParticipationMode, LotteryStatus, RandomMode, can_transition
-from src.llm import LLM
-from src import config
+from src.lottery.models import LotteryConfigError, LotteryStatus, RandomMode, can_transition
+from src.llm import LLMRequest, LLMService, Message, Role, TextPart
+from src.config import UTC_PLUS_8, get_config
 from src.lottery import db as lottery_db
 
 log = logging.getLogger(__name__)
@@ -88,23 +88,16 @@ QUIZ_GENERATION_USER_PROMPT = """
 """.strip()
 
 
-def build_quiz_generation_payload() -> List[Dict[str, Any]]:
-    if config.LLM_FORMAT == "gemini":
-        return [
-            {
-                "systemInstruction": {
-                    "parts": [{"text": QUIZ_GENERATION_SYSTEM_PROMPT}]
-                }
-            },
-            {
-                "role": "user",
-                "parts": [{"text": QUIZ_GENERATION_USER_PROMPT}]
-            },
-        ]
-    return [
-        {"role": "system", "content": QUIZ_GENERATION_SYSTEM_PROMPT},
-        {"role": "user", "content": QUIZ_GENERATION_USER_PROMPT},
-    ]
+def build_quiz_generation_request() -> LLMRequest:
+    return LLMRequest(
+        messages=(
+            Message(
+                role=Role.USER,
+                parts=(TextPart(QUIZ_GENERATION_USER_PROMPT),),
+            ),
+        ),
+        system=QUIZ_GENERATION_SYSTEM_PROMPT,
+    )
 
 
 def extract_json_object_text(text: str) -> Optional[str]:
@@ -151,24 +144,27 @@ def normalize_quiz_payload(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def generate_quiz_question() -> Dict[str, Any]:
-    llm = LLM()
-    payload_json = json.dumps(build_quiz_generation_payload(), ensure_ascii=False)
+    llm = LLMService(get_config().llm)
+    request = build_quiz_generation_request()
     last_error: Optional[Exception] = None
 
-    for attempt in range(3):
-        try:
-            result = await llm.llm_call(payload_json)
-            text = result.get("text", "")
-            json_text = extract_json_object_text(text)
-            if not json_text:
-                raise LotteryConfigError("LLM 返回格式错误，无法解析题目。")
-            data = safe_json_load(json_text)
-            if not data:
-                raise LotteryConfigError("LLM 返回格式错误，无法解析题目。")
-            return normalize_quiz_payload(data)
-        except Exception as exc:
-            last_error = exc
-            log.warning("生成抽奖题目失败，第 %s 次重试: %s", attempt + 1, exc)
+    try:
+        for attempt in range(3):
+            try:
+                result = await llm.complete(request)
+                text = result.text
+                json_text = extract_json_object_text(text)
+                if not json_text:
+                    raise LotteryConfigError("LLM 返回格式错误，无法解析题目。")
+                data = safe_json_load(json_text)
+                if not data:
+                    raise LotteryConfigError("LLM 返回格式错误，无法解析题目")
+                return normalize_quiz_payload(data)
+            except Exception as exc:
+                last_error = exc
+                log.warning("生成抽奖题目失败，第 %s 次重试: %s", attempt + 1, exc)
+    finally:
+        await llm.close()
 
     raise LotteryConfigError("生成题目失败，请稍后重试。") from last_error
 
@@ -193,7 +189,7 @@ async def check_member_eligibility(
     if min_join_days > 0:
         if not member.joined_at:
             return "无法获取加入时间，无法参与抽奖。"
-        utc8 = config.UTC_PLUS_8
+        utc8 = UTC_PLUS_8
         join_time = member.joined_at.astimezone(utc8)
         now = datetime.datetime.now(utc8)
         if (now - join_time).days < min_join_days:

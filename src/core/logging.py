@@ -1,0 +1,391 @@
+"""结构化日志运行时。
+
+输出、过滤、聚合与队列相互独立。日志提交不执行网络或磁盘等待，
+普通记录与关键记录使用独立的有界队列。
+"""
+
+from __future__ import annotations
+
+import contextvars
+import datetime
+import json
+import logging
+import logging.handlers
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from src.core.redaction import redact
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    level: str = "INFO"
+    format: str = "text"
+    stdout_enabled: bool = True
+    file_enabled: bool = False
+    file_path: str | None = None
+    file_max_bytes: int = 32 * 1024 * 1024
+    file_backup_count: int = 5
+    queue_capacity: int = 4096
+    critical_queue_capacity: int = 256
+    record_max_bytes: int = 16 * 1024
+    flush_timeout: float = 5.0
+    aggregation_interval: float = 60.0
+    aggregation_max_keys: int = 4096
+
+
+_CONTEXT: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
+    "log_context", default={}
+)
+_CONTEXT_KEYS = (
+    "request_id",
+    "task_id",
+    "agent_id",
+    "execution_id",
+    "lottery_id",
+    "error_code",
+)
+
+
+def bind_context(**values: str) -> contextvars.Token:
+    merged = dict(_CONTEXT.get())
+    merged.update({key: str(value) for key, value in values.items() if value is not None})
+    return _CONTEXT.set(merged)
+
+
+def reset_context(token: contextvars.Token) -> None:
+    _CONTEXT.reset(token)
+
+
+class ContextFilter(logging.Filter):
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__()
+        self.max_bytes = max_bytes
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        context = _CONTEXT.get()
+        for key in _CONTEXT_KEYS:
+            if getattr(record, key, None) is None and key in context:
+                setattr(record, key, context[key])
+        record.msg = redact(record.getMessage(), self.max_bytes)
+        record.args = ()
+        if record.exc_info and record.exc_info[0] is not None:
+            formatter = logging.Formatter()
+            record.exc_text = redact(
+                formatter.formatException(record.exc_info), self.max_bytes * 4
+            )
+            record.exc_info = None
+        return True
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "ts": datetime.datetime.fromtimestamp(
+                record.created, datetime.timezone.utc
+            ).isoformat(),
+            "level": record.levelname,
+            "category": getattr(record, "category", "runtime"),
+            "module": record.name,
+            "event": getattr(record, "event", ""),
+            "message": record.getMessage(),
+        }
+        for key in _CONTEXT_KEYS:
+            value = getattr(record, key, None)
+            if value is not None:
+                payload[key] = value
+        if record.exc_text:
+            payload["exception"] = record.exc_text
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+class TextFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        parts = [
+            datetime.datetime.fromtimestamp(
+                record.created, datetime.timezone.utc
+            ).isoformat(timespec="milliseconds"),
+            record.levelname,
+            getattr(record, "category", "runtime"),
+            record.name,
+            getattr(record, "event", ""),
+            record.getMessage(),
+        ]
+        for key in _CONTEXT_KEYS:
+            value = getattr(record, key, None)
+            if value is not None:
+                parts.append(f"{key}={value}")
+        line = " | ".join(str(part) for part in parts)
+        if record.exc_text:
+            line = f"{line}\n{record.exc_text}"
+        return line
+
+
+def build_fingerprint(record: logging.LogRecord) -> str:
+    scope = getattr(record, "scope_id", None) or record.name
+    return "|".join(
+        (
+            record.name,
+            str(getattr(record, "event_code", "-")),
+            str(getattr(record, "error_code", "-")),
+            str(scope),
+        )
+    )
+
+
+@dataclass
+class _AggregateEntry:
+    first_seen: float
+    last_seen: float
+    emitted_at: float
+    count: int = 1
+    suppressed: int = 0
+
+
+class AggregationBuffer:
+    """有界错误指纹聚合。
+
+    首次出现立即放行；同一指纹在周期内被抑制并累计。周期结束后由
+    定时线程输出汇总，不依赖下一次错误到达。
+    """
+
+    def __init__(
+        self,
+        max_keys: int = 4096,
+        interval: float = 60.0,
+        ttl: float = 3600.0,
+        clock: Any = time.monotonic,
+    ) -> None:
+        if max_keys <= 0 or interval <= 0:
+            raise ValueError("聚合参数必须为正数")
+        self.max_keys = max_keys
+        self.interval = interval
+        self.ttl = ttl
+        self.clock = clock
+        self._entries: dict[str, _AggregateEntry] = {}
+        self.overflow = 0
+
+    def should_emit(self, fingerprint: str) -> bool:
+        now = self.clock()
+        entry = self._entries.get(fingerprint)
+        if entry is None:
+            if len(self._entries) >= self.max_keys:
+                self.overflow += 1
+                return True
+            self._entries[fingerprint] = _AggregateEntry(now, now, now)
+            return True
+        entry.count += 1
+        entry.last_seen = now
+        if now - entry.emitted_at < self.interval:
+            entry.suppressed += 1
+            return False
+        entry.emitted_at = now
+        entry.suppressed = 0
+        return True
+
+    def drain_due(self, now: float | None = None) -> list[dict[str, Any]]:
+        current = self.clock() if now is None else now
+        result: list[dict[str, Any]] = []
+        for fingerprint, entry in list(self._entries.items()):
+            if current - entry.last_seen > self.ttl:
+                del self._entries[fingerprint]
+                continue
+            if entry.suppressed == 0:
+                continue
+            result.append(
+                {
+                    "fingerprint": fingerprint,
+                    "count": entry.count,
+                    "suppressed": entry.suppressed,
+                    "first_seen_ago": round(current - entry.first_seen, 3),
+                    "last_seen_ago": round(current - entry.last_seen, 3),
+                }
+            )
+            entry.count = 0
+            entry.suppressed = 0
+        return result
+
+
+class AggregationFilter(logging.Filter):
+    def __init__(self, buffer: AggregationBuffer) -> None:
+        super().__init__()
+        self.buffer = buffer
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(record, "_aggregated", False):
+            return True
+        if record.levelno < logging.ERROR:
+            return True
+        return self.buffer.should_emit(build_fingerprint(record))
+
+
+class RoutingHandler(logging.Handler):
+    """按级别把记录送入普通或关键队列。"""
+
+    def __init__(self, normal: queue.Queue, critical: queue.Queue) -> None:
+        super().__init__()
+        self.normal = normal
+        self.critical = critical
+        self.dropped = 0
+        self.critical_dropped = 0
+        self._lock = threading.Lock()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        target = self.critical if record.levelno >= logging.ERROR else self.normal
+        try:
+            target.put_nowait(record)
+        except queue.Full:
+            with self._lock:
+                self.dropped += 1
+                if target is self.critical:
+                    self.critical_dropped += 1
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "dropped": self.dropped,
+                "critical_dropped": self.critical_dropped,
+                "normal_pending": self.normal.qsize(),
+                "critical_pending": self.critical.qsize(),
+            }
+
+
+class _QueueWorker(threading.Thread):
+    def __init__(self, source: queue.Queue, handlers: list[logging.Handler]) -> None:
+        super().__init__(name="log-worker", daemon=True)
+        self.source = source
+        self.handlers = handlers
+        self._stop_event = threading.Event()
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                record = self.source.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self._handle(record)
+        while True:
+            try:
+                record = self.source.get_nowait()
+            except queue.Empty:
+                break
+            self._handle(record)
+
+    def _handle(self, record: logging.LogRecord) -> None:
+        for handler in self.handlers:
+            if record.levelno >= handler.level:
+                handler.handle(record)
+
+    def stop(self, timeout: float) -> bool:
+        self._stop_event.set()
+        self.join(timeout)
+        return not self.is_alive()
+
+
+class LoggingRuntime:
+    def __init__(self, config: LoggingConfig) -> None:
+        self.config = config
+        self.buffer = AggregationBuffer(
+            max_keys=config.aggregation_max_keys,
+            interval=config.aggregation_interval,
+        )
+        self.normal_queue: queue.Queue = queue.Queue(maxsize=config.queue_capacity)
+        self.critical_queue: queue.Queue = queue.Queue(
+            maxsize=config.critical_queue_capacity
+        )
+        self.routing = RoutingHandler(self.normal_queue, self.critical_queue)
+        self._handlers: list[logging.Handler] = []
+        self._workers: list[_QueueWorker] = []
+        self._flusher: threading.Thread | None = None
+        self._stop = threading.Event()
+        self.started = False
+        self.lost_on_shutdown = 0
+
+    def start(self) -> None:
+        if self.started:
+            return
+        context_filter = ContextFilter(self.config.record_max_bytes)
+        self.routing.addFilter(context_filter)
+        self.routing.addFilter(AggregationFilter(self.buffer))
+        self.routing.setLevel(1)
+
+        formatter: logging.Formatter
+        if self.config.format == "json":
+            formatter = JsonFormatter()
+        else:
+            formatter = TextFormatter()
+
+        if self.config.stdout_enabled:
+            stdout = logging.StreamHandler()
+            stdout.setFormatter(formatter)
+            self._handlers.append(stdout)
+        if self.config.file_enabled and self.config.file_path:
+            file_handler = logging.handlers.RotatingFileHandler(
+                filename=self.config.file_path,
+                maxBytes=self.config.file_max_bytes,
+                backupCount=self.config.file_backup_count,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            self._handlers.append(file_handler)
+
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        level = logging.getLevelName(self.config.level.upper())
+        root.setLevel(level if isinstance(level, int) else logging.INFO)
+        root.addHandler(self.routing)
+
+        for source in (self.normal_queue, self.critical_queue):
+            worker = _QueueWorker(source, self._handlers)
+            worker.start()
+            self._workers.append(worker)
+
+        self._flusher = threading.Thread(
+            target=self._flush_loop, name="log-flusher", daemon=True
+        )
+        self._flusher.start()
+        self.started = True
+
+    def _flush_loop(self) -> None:
+        interval = max(0.5, min(self.config.aggregation_interval, 5.0))
+        while not self._stop.wait(interval):
+            for item in self.buffer.drain_due():
+                self._emit_summary(item)
+
+    def _emit_summary(self, item: dict[str, Any]) -> None:
+        logging.getLogger("dcbot.aggregate").error(
+            "重复错误汇总: fingerprint=%s count=%s suppressed=%s",
+            item["fingerprint"],
+            item["count"],
+            item["suppressed"],
+            extra={"event": "log_aggregate", "_aggregated": True},
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        data = self.routing.snapshot()
+        data["aggregation_keys"] = len(self.buffer._entries)
+        data["aggregation_overflow"] = self.buffer.overflow
+        data["lost_on_shutdown"] = self.lost_on_shutdown
+        return data
+
+    def shutdown(self) -> None:
+        if not self.started:
+            return
+        self._stop.set()
+        if self._flusher is not None:
+            self._flusher.join(1.0)
+        for worker in self._workers:
+            if not worker.stop(self.config.flush_timeout):
+                self.lost_on_shutdown += worker.source.qsize()
+        root = logging.getLogger()
+        root.removeHandler(self.routing)
+        for handler in self._handlers:
+            handler.flush()
+            handler.close()
+        self._handlers.clear()
+        self._workers.clear()
+        self.started = False
