@@ -1038,8 +1038,18 @@ def _validate_enabled(config: AppConfig, require_secrets: bool) -> None:
         return
     import os
 
-    if config.chat.enabled and not os.path.isfile(config.chat.prompt_file):
-        raise ConfigError(f"聊天提示词文件不存在: {config.chat.prompt_file}")
+    if config.chat.enabled:
+        if not os.path.isfile(config.chat.prompt_file):
+            raise ConfigError(f"聊天提示词文件不存在: {config.chat.prompt_file}")
+        if config.llm.tool_call_mode == "custom":
+            custom_files = (
+                config.chat.custom_prompt_1_file,
+                config.chat.custom_prompt_2_file,
+                config.chat.custom_tool_prompt_file,
+            )
+            for path in custom_files:
+                if not os.path.isfile(path):
+                    raise ConfigError(f"Custom 提示词文件不存在: {path}")
     if config.summary.enabled and not os.path.isfile(config.summary.prompt_file):
         raise ConfigError(f"总结提示词文件不存在: {config.summary.prompt_file}")
     if config.mcp.enabled and not os.path.isfile(config.mcp.config_file):

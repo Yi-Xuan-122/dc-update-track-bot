@@ -88,12 +88,18 @@ class ImagePart:
     url: str | None = None
     data: bytes | None = None
     mime_type: str = ""
+    # 简单稳定的用途标签，用于维持图片与工具正文描述的对应关系。
+    label: str = ""
 
     def __post_init__(self) -> None:
         if self.url is None and self.data is None:
             raise ValueError("ImagePart 必须包含 url 或 data")
         if self.data is not None and not self.mime_type:
             raise ValueError("ImagePart 使用 data 时必须提供 mime_type")
+        if self.label and not isinstance(self.label, str):
+            raise ValueError("ImagePart 用途标签必须是字符串")
+        if self.label and len(self.label) > 64:
+            raise ValueError("ImagePart 用途标签过长")
 
 
 @dataclass(frozen=True)

@@ -44,11 +44,19 @@ def _image_attachment_urls(attachments: Any) -> List[str]:
 
 
 def parse_user_ids(members: Optional[str]) -> Set[int]:
-    #我们期望获得的str为:<@id1><@id2>然后把它们解析为字典
-    if not members:
+    """解析成员 Mention。
+
+    None 表示未提供 members，返回空集合，调用方据此总结全部成员。
+    提供了参数但没有有效 Mention 时抛出 ValueError，调用方必须明确
+    拒绝，不能把无效筛选扩大为全部成员。
+    """
+
+    if members is None:
         return set()
-    ids_str = re.findall(r'<@!?(\d+)>',members)
+    ids_str = re.findall(r"<@!?(\d+)>", members)
     user_ids = {int(uid) for uid in ids_str}
+    if not user_ids:
+        raise ValueError("members 参数中没有可识别的成员 Mention")
     return user_ids
 
 

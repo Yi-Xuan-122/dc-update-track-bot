@@ -2,7 +2,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands 
 import logging
-from src.llm import LLMRequest, LLMService, MediaService
+from dataclasses import dataclass
+from src.llm import FinishReason, LLMRequest, LLMService, MediaService
 from src.discord_output import smart_split_message
 from src.summary.summary_aux import parse_user_ids, summary_prompt_callback
 from src.summary.summary_ui import summary_check_view
@@ -14,6 +15,86 @@ import asyncio
 import re
 
 log = logging.getLogger(__name__)
+
+_INCOMPLETE_NOTE = "⚠️ 模型输出达到上限，以下内容可能缺失。\n\n"
+
+
+def summary_completion_issue(finish_reason: FinishReason) -> str | None:
+    """返回非完整结束原因；None 表示可以按完整报告发布。"""
+
+    if finish_reason is FinishReason.COMPLETED:
+        return None
+    if finish_reason is FinishReason.MAX_TOKENS:
+        return "模型输出达到上限，报告不完整"
+    if finish_reason is FinishReason.BLOCKED:
+        return "模型响应被拦截"
+    if finish_reason is FinishReason.STOP_SEQUENCE:
+        return "模型命中停止序列，报告可能不完整"
+    if finish_reason is FinishReason.TOOL_CALLS:
+        return "模型要求调用工具，Summary 不执行工具"
+    if finish_reason is FinishReason.CONTINUATION_REQUIRED:
+        return "模型要求继续生成，Summary 不自动续写"
+    return f"模型异常结束: {finish_reason.value}"
+
+
+@dataclass(frozen=True)
+class SummaryDelivery:
+    sent: int
+    total: int
+    error: str | None = None
+
+
+async def deliver_summary(
+    interaction: Any,
+    chunks: List[str],
+    footer: str,
+    *,
+    incomplete: bool = False,
+) -> SummaryDelivery:
+    """按顺序发送报告分段，返回实际交付状态。
+
+    此函数不更新私密确认消息；调用方只能在完整交付后声明成功。
+    """
+
+    total = len(chunks)
+    if not total:
+        return SummaryDelivery(sent=0, total=0, error="没有可发送的报告分段")
+    title = "📝 | 聊天摘要报告"
+    first_description = chunks[0]
+    if incomplete:
+        title += "（不完整）"
+        first_description = _INCOMPLETE_NOTE + first_description
+    sent = 0
+    try:
+        main_embed = discord.Embed(
+            title=title,
+            description=first_description,
+            color=discord.Color.gold(),
+        )
+        main_embed.set_footer(text=footer)
+        await interaction.followup.send(
+            content=f"{interaction.user.mention} 提交的总结报告：",
+            embed=main_embed,
+            ephemeral=False,
+        )
+        sent = 1
+        for chunk in chunks[1:]:
+            await interaction.followup.send(
+                embed=discord.Embed(
+                    description=chunk,
+                    color=discord.Color.gold(),
+                ),
+                ephemeral=False,
+            )
+            sent += 1
+    except Exception as exc:
+        message = str(exc).strip()
+        return SummaryDelivery(
+            sent=sent,
+            total=total,
+            error=message[:200] if message else type(exc).__name__,
+        )
+    return SummaryDelivery(sent=sent, total=total)
 
 
 class summarizerCog(commands.Cog):
@@ -71,7 +152,28 @@ class summarizerCog(commands.Cog):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        user_ids = parse_user_ids(members)
+        try:
+            user_ids = parse_user_ids(members)
+        except ValueError as exc:
+            await interaction.edit_original_response(
+                content=f"❌ | {exc}", view=None
+            )
+            return
+        if message_length <= 0:
+            await interaction.edit_original_response(
+                content="❌ | 消息条数必须为正整数。", view=None
+            )
+            return
+        history_max = self.config.summary.history_max
+        if message_length > history_max:
+            await interaction.edit_original_response(
+                content=(
+                    f"❌ | 请求的消息条数 {message_length} 超过 Summary 上限 "
+                    f"{history_max}。"
+                ),
+                view=None,
+            )
+            return
         match = re.match(r'https://discord.com/channels/(\d+)/(\d+)/(\d+)', url)
         if not match:
             await interaction.followup.send(
@@ -149,37 +251,52 @@ class summarizerCog(commands.Cog):
             response = await llm.complete(
                 LLMRequest(messages=tuple(messages), system=self.prompt)
             )
+            issue = summary_completion_issue(response.finish_reason)
+            incomplete = response.finish_reason is FinishReason.MAX_TOKENS
+            if issue is not None and not incomplete:
+                await interaction.edit_original_response(
+                    content=f"❌ | AI 总结未正常完成: {issue}",
+                    embed=None,
+                    view=None,
+                )
+                return
             summary_chunks = smart_split_message(response.text)
             if not summary_chunks:
-                await interaction.edit_original_response(content="❌ | AI 未能生成任何总结内容。")
-                return
-             # 1. 首先更新之前的私密信息，告知用户已完成
-            await interaction.edit_original_response(
-                content="✅ | 总结已完成，结果已发送至频道中。", 
-                embed=None, 
-                view=None
-            )
-
-            # 2. 构造主 Embed
-            main_embed = discord.Embed(
-                title="📝 | 聊天摘要报告",
-                description=summary_chunks[0],
-                color=discord.Color.gold()
-            )
-            main_embed.set_footer(text=f"分析了 {len(message)} 条消息 | 模式: {self.config.llm.format}")
-            
-            # 3. 使用 followup.send 并且设置 ephemeral=False (默认就是 False，但为了明确可以加上)
-            # 这条消息频道内所有人可见
-            await interaction.followup.send(content=f"{interaction.user.mention} 提交的总结报告：", embed=main_embed, ephemeral=False)
-
-            # 4. 如果有后续分段，同样公开发送
-            for i in range(1, len(summary_chunks)):
-                next_embed = discord.Embed(
-                    description=summary_chunks[i],
-                    color=discord.Color.gold()
+                await interaction.edit_original_response(
+                    content="❌ | AI 未能生成任何总结内容。",
+                    embed=None,
+                    view=None,
                 )
-                await interaction.followup.send(embed=next_embed, ephemeral=False)
-
+                return
+            footer = (
+                f"分析了 {len(message)} 条消息 | "
+                f"模式: {self.config.llm.format}"
+            )
+            delivery = await deliver_summary(
+                interaction,
+                summary_chunks,
+                footer,
+                incomplete=incomplete,
+            )
+            if delivery.error is not None:
+                await interaction.edit_original_response(
+                    content=(
+                        "⚠️ | 总结已生成，但发送中断：已发送 "
+                        f"{delivery.sent}/{delivery.total} 段。"
+                        f"原因: {delivery.error}"
+                    ),
+                    embed=None,
+                    view=None,
+                )
+                return
+            status = "✅ | 总结已完成"
+            if incomplete:
+                status = "⚠️ | 总结已完成，但模型输出被截断，报告不完整"
+            await interaction.edit_original_response(
+                content=f"{status}，已发送 {delivery.sent} 段至频道中。",
+                embed=None,
+                view=None,
+            )
 
         except HistoryError as exc:
             await interaction.edit_original_response(content=f"❌ | 历史抓取失败: {exc.message}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -19,6 +20,7 @@ from src.agent.models import (
 from src.config import AgentSettings
 from src.llm.service import LLMService
 from src.llm.types import (
+    ContentPart,
     FinishReason,
     ImagePart,
     LLMError,
@@ -39,6 +41,7 @@ from src.tools.models import (
     ToolResultRecord,
     ToolSnapshot,
     ToolStatus,
+    image_label,
 )
 from src.tools.runtime import ToolRuntime
 
@@ -477,17 +480,14 @@ class AgentService:
                             records=records,
                             error_code="agent_timeout",
                         )
-                    messages.append(
-                        Message(
-                            role=Role.USER,
-                            parts=(
-                                TextPart(
-                                    _custom_result(
-                                        record, calls, max_calls
-                                    )
-                                ),
-                            ),
+                    parts: list[ContentPart] = [
+                        TextPart(
+                            _custom_result(record, calls, max_calls)
                         )
+                    ]
+                    parts.extend(record.images)
+                    messages.append(
+                        Message(role=Role.USER, parts=tuple(parts))
                     )
                     if request.custom_prompt_1:
                         messages.append(
@@ -591,7 +591,9 @@ class AgentService:
                         "初始上下文图片超过上限", category="media"
                     )
                 return ImagePart(
-                    data=blob.data, mime_type=blob.mime_type
+                    data=blob.data,
+                    mime_type=blob.mime_type,
+                    label=image.label,
                 )
             total += len(image.data or b"")
             return image
@@ -663,21 +665,28 @@ class AgentService:
         admitted: list[ToolResultRecord] = []
         for record in batch:
             kept: list[Any] = []
-            rejected = False
-            for image in record.images:
+            rejected: dict[str, str] = {}
+            for index, image in enumerate(record.images):
+                label = image_label(image, index)
                 size = len(image.data or b"")
                 if size > 0 and used + size > limit:
-                    rejected = True
+                    rejected[label] = "agent_budget"
                     continue
                 used += size
                 kept.append(image)
+            content = _render_admitted_image_markers(
+                record.content, tuple(kept), rejected
+            )
             if rejected:
-                record = replace(
-                    record,
-                    images=tuple(kept),
-                    content=record.content
-                    + "\n[images rejected: agent_budget]",
-                )
+                content += "\n[images rejected: " + ", ".join(
+                    f"{label}: {reason}"
+                    for label, reason in rejected.items()
+                ) + "]"
+            record = replace(
+                record,
+                images=tuple(kept),
+                content=content,
+            )
             admitted.append(record)
         return admitted
 
@@ -708,7 +717,7 @@ class AgentService:
             and all(can_parallel(call.name) for call in calls)
         )
         if not parallel:
-            results: list[ToolResultRecord] = []
+            serial_results: list[ToolResultRecord] = []
             admitted = list(existing)
             for call in calls:
                 record = await self._execute_tool(
@@ -719,14 +728,15 @@ class AgentService:
                     admitted, [record], base_bytes
                 )[0]
                 admitted.append(record)
-                results.append(record)
+                serial_results.append(record)
                 if time.monotonic() >= deadline:
                     # 保留已完成的记录；未执行的调用由调用方填充超时结果。
                     break
-            return results
+            return serial_results
 
         concurrency = max(1, self.tools.settings.agent_concurrency)
         semaphore = asyncio.Semaphore(concurrency)
+        admitted = list(existing)
 
         async def one(
             index: int, call: ToolCall
@@ -735,14 +745,18 @@ class AgentService:
                 record = await self._execute_tool(
                     call, context, snapshot, deadline
                 )
+                # 在协程返回前完成准入，Task 只保存裁剪后的结果。
+                record = self._admit_batch_images(
+                    admitted, [record], base_bytes
+                )[0]
+                admitted.append(record)
             return index, record
 
         tasks = [
             asyncio.create_task(one(index, call))
             for index, call in enumerate(calls)
         ]
-        results: list[ToolResultRecord | None] = [None] * len(calls)
-        admitted = list(existing)
+        parallel_results: list[ToolResultRecord | None] = [None] * len(calls)
         pending = set(tasks)
         try:
             while pending:
@@ -751,19 +765,16 @@ class AgentService:
                 )
                 for task in done:
                     index, record = task.result()
-                    # 并发结果完成时立即准入，避免整批结果同时驻留。
-                    record = self._admit_batch_images(
-                        admitted, [record], base_bytes
-                    )[0]
-                    admitted.append(record)
-                    results[index] = record
+                    parallel_results[index] = record
         except BaseException:
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
-        return [record for record in results if record is not None]
+        return [
+            record for record in parallel_results if record is not None
+        ]
 
     async def _complete(
         self,
@@ -806,6 +817,29 @@ class AgentService:
                 if remaining <= delay:
                     raise AgentError("Agent 总时限已到", code="agent_timeout") from exc
                 await asyncio.sleep(delay)
+
+
+_IMAGE_MARKER = re.compile(r"\[image:([A-Za-z0-9_.-]+)\]")
+
+
+def _render_admitted_image_markers(
+    content: str,
+    images: tuple[ImagePart, ...],
+    rejected: dict[str, str],
+) -> str:
+    """在累计预算检查后渲染工具正文中的图片占位标记。"""
+
+    accepted = {
+        image_label(image, index) for index, image in enumerate(images)
+    }
+
+    def replace(match: re.Match[str]) -> str:
+        label = match.group(1)
+        if label in accepted:
+            return "attached"
+        return f"not provided ({rejected.get(label, 'unavailable')})"
+
+    return _IMAGE_MARKER.sub(replace, content)
 
 
 def _initial_image_bytes(messages: tuple[Message, ...]) -> int:

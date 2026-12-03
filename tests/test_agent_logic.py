@@ -1,3 +1,4 @@
+# pyright: reportArgumentType=false
 from __future__ import annotations
 
 import asyncio
@@ -641,19 +642,30 @@ async def test_custom_mode_applies_total_image_budget() -> None:
     class ImageLLM(FakeLLM):
         media = SimpleNamespace(settings=SimpleNamespace(max_agent_bytes=1000))
 
+        def __init__(self, responses: list[LLMResponse]) -> None:
+            super().__init__(responses)
+            self.requests: list[Any] = []
+
+        async def complete(
+            self, request: Any, *, attempts: int | None = None
+        ) -> LLMResponse:
+            self.requests.append(request)
+            return await super().complete(request, attempts=attempts)
+
+    llm = ImageLLM(
+        [
+            LLMResponse(
+                text='<custom_tool_call>name="echo", "text"="hi"</custom_tool_call>',
+                tool_calls=(),
+                finish_reason=FinishReason.COMPLETED,
+                usage=Usage(),
+                assistant=Message(role=Role.ASSISTANT, parts=()),
+            ),
+            text_response(),
+        ]
+    )
     service = AgentService(
-        ImageLLM(
-            [
-                LLMResponse(
-                    text='<custom_tool_call>name="echo", "text"="hi"</custom_tool_call>',
-                    tool_calls=(),
-                    finish_reason=FinishReason.COMPLETED,
-                    usage=Usage(),
-                    assistant=Message(role=Role.ASSISTANT, parts=()),
-                ),
-                text_response(),
-            ]
-        ),
+        llm,
         ImageTools(),  # type: ignore[arg-type]
         AgentSettings(max_tool_rounds=4),
     )
@@ -667,6 +679,17 @@ async def test_custom_mode_applies_total_image_budget() -> None:
     assert result.state is AgentState.COMPLETED
     assert len(result.tool_results[0].images) == 1
     assert "agent_budget" in result.tool_results[0].content
+
+    # Custom 结果中的已准入图片必须进入下一轮模型上下文。
+    final_request = llm.requests[-1]
+    image_parts = [
+        part
+        for message in final_request.messages
+        for part in message.parts
+        if isinstance(part, ImagePart)
+    ]
+    assert len(image_parts) == 1
+    assert image_parts[0].data == b"x" * 700
 
 
 @pytest.mark.asyncio
@@ -860,7 +883,18 @@ async def test_initial_url_images_are_resolved_for_budget() -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_tool_results_are_admitted_as_completed() -> None:
+async def test_concurrent_tool_results_are_admitted_as_completed(
+    monkeypatch,
+) -> None:
+    worker_tasks: list[asyncio.Task | None] = []
+    original_admit = AgentService._admit_batch_images
+
+    def spy(self, existing, batch, base_bytes=0):
+        worker_tasks.append(asyncio.current_task())
+        return original_admit(self, existing, batch, base_bytes)
+
+    monkeypatch.setattr(AgentService, "_admit_batch_images", spy)
+
     class ConcurrentImageTools(FakeTools):
         def __init__(self) -> None:
             super().__init__()
@@ -914,6 +948,9 @@ async def test_concurrent_tool_results_are_admitted_as_completed() -> None:
     assert any(
         "agent_budget" in record.content for record in result.tool_results
     )
+    # 准入必须在并发工作协程内完成，而不是等 Task 返回后在主管道处理。
+    assert worker_tasks
+    assert all(task is not asyncio.current_task() for task in worker_tasks)
 
 
 @pytest.mark.asyncio

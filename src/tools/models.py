@@ -9,6 +9,13 @@ from typing import Any
 from src.llm.types import ImagePart, ToolResult as LLMToolResult
 
 
+def image_label(image: ImagePart, index: int) -> str:
+    """返回图片的稳定标识；没有用途标签时使用原始索引。"""
+
+    label = str(image.label or "").strip()
+    return label or f"image[{index}]"
+
+
 class Effect(str, Enum):
     READ_ONLY = "READ_ONLY"
     WRITE = "WRITE"
@@ -104,8 +111,10 @@ class ToolResultRecord:
         content = self.content
         if self.images:
             refs = ", ".join(
-                f"{image.mime_type or 'image'} {len(image.data or b'')} bytes"
-                for image in self.images
+                f"{image_label(image, index)} "
+                f"({image.mime_type or 'image'}, "
+                f"{len(image.data or b'')} bytes)"
+                for index, image in enumerate(self.images)
             )
             content += f"\n[attached images: {refs}]"
         return LLMToolResult(

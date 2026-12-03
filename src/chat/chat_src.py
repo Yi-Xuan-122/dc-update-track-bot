@@ -8,12 +8,52 @@ from discord.ext import commands
 from src.agent.models import AgentRequest, AgentState
 from src.agent.service import AgentService
 from src.chat.chat_aux import ChatHistoryTemplate, chat_prompt_callback
-from src.config import AppConfig, get_config, read_text
+from src.config import AppConfig, ChatSettings, get_config, read_text
 from src.discord_output import smart_split_message
 from src.llm import LLMService, MediaService, Message, Role, TextPart
 from src.scheduler.models import HistoryRequest
 from src.tools.models import ToolContext, ToolDefinition
 from src.tools.runtime import ToolRuntime
+
+
+def load_chat_prompts(
+    chat: ChatSettings, mode: str
+) -> tuple[str, str, str]:
+    """按实际工具模式读取提示词。
+
+    Native 与 Disabled 模式不使用 Custom Prompt；缺少对应文件不能成为
+    这两类合法配置的初始化依赖。
+    """
+
+    system_prompt = read_text(chat.prompt_file)
+    if mode != "custom":
+        return system_prompt, "", ""
+    return (
+        system_prompt,
+        read_text(chat.custom_prompt_1_file),
+        read_text(chat.custom_prompt_2_file),
+    )
+
+
+def _merge_trigger_message(
+    messages: list[discord.Message],
+    trigger_message: discord.Message,
+    limit: int,
+) -> list[discord.Message]:
+    """确保触发 Chat 的消息存在于上下文中。
+
+    历史 API 可能没有返回刚刚发送的消息。补偿时按消息 ID 去重，
+    按雪花 ID 恢复时间顺序，并继续遵守历史消息数量上限。
+    """
+
+    if limit <= 0:
+        return []
+    if any(item.id == trigger_message.id for item in messages):
+        return messages[-limit:]
+    merged = [item for item in messages if item.id != trigger_message.id]
+    merged.append(trigger_message)
+    merged.sort(key=lambda item: item.id)
+    return merged[-limit:]
 
 
 class LLM_Chat(commands.Cog):
@@ -35,9 +75,11 @@ class LLM_Chat(commands.Cog):
             owns_media=media is None,
         )
         self.agent = AgentService(self.llm, self.tools, cfg.agent)
-        self.system_prompt = read_text(cfg.chat.prompt_file)
-        self.custom_prompt_1 = read_text(cfg.chat.custom_prompt_1_file)
-        self.custom_prompt_2 = read_text(cfg.chat.custom_prompt_2_file)
+        (
+            self.system_prompt,
+            self.custom_prompt_1,
+            self.custom_prompt_2,
+        ) = load_chat_prompts(cfg.chat, cfg.llm.tool_call_mode)
         self.log = logging.getLogger("LLM_Chat")
 
     def update_config(self, config: AppConfig) -> None:
@@ -45,9 +87,11 @@ class LLM_Chat(commands.Cog):
 
         self.config = config
         self.agent.settings = config.agent
-        self.system_prompt = read_text(config.chat.prompt_file)
-        self.custom_prompt_1 = read_text(config.chat.custom_prompt_1_file)
-        self.custom_prompt_2 = read_text(config.chat.custom_prompt_2_file)
+        (
+            self.system_prompt,
+            self.custom_prompt_1,
+            self.custom_prompt_2,
+        ) = load_chat_prompts(config.chat, config.llm.tool_call_mode)
 
     async def close(self):
         await self.agent.wait_idle(30.0)
@@ -72,19 +116,23 @@ class LLM_Chat(commands.Cog):
         return False
 
     async def _fetch_anchored_history(
-        self, trigger_message: discord.Message, limit: int = 100
+        self, trigger_message: discord.Message, limit: int | None = None
     ) -> list[discord.Message]:
+        history_limit = (
+            self.config.chat.history_limit if limit is None else limit
+        )
         request = HistoryRequest(
             guild_id=trigger_message.guild.id if trigger_message.guild else 0,
             channel_id=trigger_message.channel.id,
             requester_id=trigger_message.author.id,
-            requested_count=limit,
+            requested_count=history_limit,
             before_message_id=trigger_message.id + 1,
             context="chat",
             timeout=self.config.chat.history_timeout,
         )
         messages = await self.bot.history.fetch(request)
-        return list(reversed(messages))
+        ordered = list(reversed(messages))
+        return _merge_trigger_message(ordered, trigger_message, history_limit)
 
     def _build_system_prompt(
         self,
@@ -178,7 +226,7 @@ class LLM_Chat(commands.Cog):
         )
         try:
             async with message.channel.typing():
-                history = await self._fetch_anchored_history(message, limit=100)
+                history = await self._fetch_anchored_history(message)
                 processor = ChatHistoryTemplate(
                     bot_user=self.bot.user,
                     admin_ids=set(cfg.bot.admin_ids),

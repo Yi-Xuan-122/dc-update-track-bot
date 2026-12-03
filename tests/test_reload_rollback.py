@@ -1,5 +1,6 @@
 """验证 L2 回滚只处理实际完成的状态变更。"""
 
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false
 from __future__ import annotations
 
 import asyncio

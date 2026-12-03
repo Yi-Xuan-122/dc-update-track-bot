@@ -91,16 +91,25 @@ class DiscordTool(BaseTool):
         else:
             return f"[DiscordTool]Error: Unknown instruction '{instruction}'"
 
-    async def _fetch_image(self, url: Optional[str]) -> Optional[ImagePart]:
-        """下载图片并返回结构化图片内容，不把 Base64 当作普通文本。"""
+    async def _fetch_image(
+        self, url: Optional[str], label: str
+    ) -> tuple[Optional[ImagePart], str]:
+        """下载图片并返回结构化图片内容与失败原因。"""
         if not url:
-            return None
+            return None, "absent"
         try:
             blob = await self._media_service().fetch(url)
-            return ImagePart(data=blob.data, mime_type=blob.mime_type)
+            return (
+                ImagePart(
+                    data=blob.data,
+                    mime_type=blob.mime_type,
+                    label=label,
+                ),
+                "",
+            )
         except Exception as e:
             log.error(f"Failed to fetch image: {e}")
-            return None
+            return None, f"download_failed ({type(e).__name__})"
 
     async def _get_raw_user_data_and_urls(
         self, user_id: int
@@ -189,9 +198,15 @@ class DiscordTool(BaseTool):
 
         # 3. 图片通过 Media Service 下载，作为结构化图片内容附加
         images: list[ImagePart] = []
-        global_avatar = await self._fetch_image(raw_user['avatar_url'])
-        banner = await self._fetch_image(raw_user['banner_url'])
-        server_avatar = await self._fetch_image(server_avatar_url)
+        global_avatar, global_avatar_reason = await self._fetch_image(
+            raw_user["avatar_url"], "global_avatar"
+        )
+        banner, banner_reason = await self._fetch_image(
+            raw_user["banner_url"], "banner"
+        )
+        server_avatar, server_avatar_reason = await self._fetch_image(
+            server_avatar_url, "server_avatar"
+        )
         for image in (global_avatar, banner, server_avatar):
             if image is not None:
                 images.append(image)
@@ -206,8 +221,20 @@ class DiscordTool(BaseTool):
                 "Avatar URL": raw_user['avatar_url'],
                 "Banner URL": raw_user['banner_url'] if raw_user['banner_url'] else "None",
                 "Accent Color": str(raw_user['accent_color']),
-                "Avatar": "attached" if global_avatar else "None",
-                "Banner": "attached" if banner else "None"
+                "Avatar": (
+                    "[image:global_avatar]"
+                    if global_avatar is not None
+                    else f"not provided ({global_avatar_reason})"
+                ),
+                "Banner": (
+                    "[image:banner]"
+                    if banner is not None
+                    else (
+                        f"not provided ({banner_reason})"
+                        if raw_user["banner_url"]
+                        else "None"
+                    )
+                )
             }
         }
 
@@ -222,7 +249,15 @@ class DiscordTool(BaseTool):
                 "Nickname": member.display_name,
                 "Joined At": str(member.joined_at),
                 "Server Avatar URL": server_avatar_url if server_avatar_url else "Same as Global",
-                "Server Avatar": "attached" if server_avatar else "Same as Global",
+                "Server Avatar": (
+                    "[image:server_avatar]"
+                    if server_avatar is not None
+                    else (
+                        f"not provided ({server_avatar_reason})"
+                        if server_avatar_url
+                        else "Same as Global"
+                    )
+                ),
                 "Roles": roles,
                 "Key Permissions": key_permissions,
                 "Status": str(member.status)

@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 import time
 import uuid
 from contextvars import ContextVar
@@ -31,6 +32,7 @@ from src.tools.models import (
     ToolSnapshot,
     ToolSource,
     ToolStatus,
+    image_label,
 )
 from src.tools.registry import ToolRegistrationError, ToolRegistry
 
@@ -43,6 +45,27 @@ AuthorizationChecker = Callable[
 
 _CANCELLED_TTL = 600.0
 _CANCELLED_MAX = 1024
+_IMAGE_MARKER = re.compile(r"\[image:([A-Za-z0-9_.-]+)\]")
+
+
+def _render_image_markers(
+    content: str,
+    rejected: dict[str, str],
+) -> str:
+    """替换本阶段被拒绝图片的占位标记。
+
+    已通过单图准入的标记保留到 Agent 累计预算检查之后，由 Agent
+    统一渲染为 attached 或被累计预算拒绝的明确原因。
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        label = match.group(1)
+        reason = rejected.get(label)
+        if reason is None:
+            return match.group(0)
+        return f"not provided ({reason})"
+
+    return _IMAGE_MARKER.sub(replace, content)
 
 
 @dataclass
@@ -357,12 +380,18 @@ class ToolRuntime:
                     started,
                     execution_id,
                 )
-            content, truncated = _truncate(
-                output.content or "", self.settings.text_result_max_bytes
-            )
             images, rejected = self._admit_images(output.images)
+            content = _render_image_markers(
+                output.content or "", rejected
+            )
+            content, truncated = _truncate(
+                content, self.settings.text_result_max_bytes
+            )
             if rejected:
-                content += "\n[images rejected: " + ", ".join(rejected) + "]"
+                content += "\n[images rejected: " + ", ".join(
+                    f"{label}: {reason}"
+                    for label, reason in rejected.items()
+                ) + "]"
             return ToolResultRecord(
                 call_id=call.id,
                 name=call.name,
@@ -414,14 +443,18 @@ class ToolRuntime:
 
     def _admit_images(
         self, images: tuple[Any, ...]
-    ) -> tuple[tuple[Any, ...], list[str]]:
-        """工具结果进入 Agent 所有前完成图片准入。"""
+    ) -> tuple[tuple[Any, ...], dict[str, str]]:
+        """工具结果进入 Agent 所有前完成图片准入。
+
+        拒绝原因与图片用途标签一起返回，调用方据此修正正文描述。
+        """
 
         valid: list[Any] = []
-        rejected: list[str] = []
-        for image in images:
+        rejected: dict[str, str] = {}
+        for index, image in enumerate(images):
+            label = image_label(image, index)
             if getattr(image, "data", None) is None:
-                rejected.append("url")
+                rejected[label] = "missing_data"
                 continue
             try:
                 actual = validate_image_bytes(
@@ -430,7 +463,7 @@ class ToolRuntime:
                     self.max_image_bytes,
                 )
             except Exception:
-                rejected.append("invalid")
+                rejected[label] = "invalid_image"
                 continue
             valid.append(
                 replace(image, mime_type=actual)

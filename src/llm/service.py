@@ -233,7 +233,11 @@ class LLMService:
                 total_bytes += len(blob.data)
                 if total_bytes > limit:
                     raise LLMProtocolError("单次请求图片总量超过上限")
-                return ImagePart(data=blob.data, mime_type=blob.mime_type)
+                return ImagePart(
+                    data=blob.data,
+                    mime_type=blob.mime_type,
+                    label=image.label,
+                )
             if image.data is not None:
                 actual_mime = validate_image_bytes(
                     image.data,
