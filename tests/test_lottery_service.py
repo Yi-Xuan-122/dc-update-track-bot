@@ -170,7 +170,11 @@ class DrawRepository:
         self.fail_calls: list[tuple[Any, ...]] = []
 
     async def claim_draw(
-        self, _lottery_id: int, _now: datetime.datetime, _token: str
+        self,
+        _lottery_id: int,
+        _now: datetime.datetime,
+        _token: str,
+        max_attempts: int | None = None,
     ) -> bool:
         return True
 
@@ -307,3 +311,174 @@ def test_query_embeds_chunk_long_winner_lines() -> None:
         field.value or "" for embed in embeds for field in embed.fields
     )
     assert sum(joined.count(f"<@{100 + index}>") for index in range(60)) == 60
+
+
+async def test_list_lotteries_filters_inaccessible_channels() -> None:
+    visible = make_event(lottery_id=1, channel_id=20)
+    hidden = make_event(lottery_id=2, channel_id=21)
+
+    class Repository:
+        async def list_lotteries(
+            self, _statuses: Any, _limit: int, _offset: int, **_kwargs: Any
+        ) -> list[LotteryEvent]:
+            return [visible, hidden]
+
+    service = make_service(Repository())
+    events = await service.list_lotteries(
+        [LotteryLifecycle.FINISHED],
+        99,
+        False,
+        guild_id=10,
+        can_access_channel=lambda channel_id: channel_id == 20,
+    )
+
+    assert [event.lottery_id for event in events] == [1]
+
+
+async def test_query_denies_inaccessible_channel() -> None:
+    event = make_event(lifecycle=LotteryLifecycle.FINISHED, channel_id=21)
+
+    class Repository:
+        async def get_event(self, _lottery_id: int) -> LotteryEvent:
+            return event
+
+    service = make_service(Repository())
+
+    with pytest.raises(LotteryNotFound):
+        await service.query(
+            1,
+            99,
+            False,
+            guild_id=10,
+            can_access_channel=lambda _channel_id: False,
+        )
+
+
+async def test_query_allows_creator_without_channel_access() -> None:
+    assert await LotteryService._channel_allowed(None, 21) is True
+    service = make_service(SimpleNamespace())
+    event = make_event(creator_id=99, channel_id=21)
+    assert await service._can_access_event(
+        event, 99, False, 10, lambda _channel_id: False
+    )
+
+
+def test_group_embeds_respects_message_capacity() -> None:
+    import discord
+
+    from src.lottery.command import group_embeds_by_message
+
+    embeds = [
+        discord.Embed(title="A", description="a" * 3000),
+        discord.Embed(title="B", description="b" * 3000),
+        discord.Embed(title="C", description="c" * 1000),
+    ]
+    groups = group_embeds_by_message(embeds)
+
+    assert len(groups) == 2
+    assert [embed for group in groups for embed in group] == embeds
+    for group in groups:
+        total = sum(
+            len(embed.title or "") + len(embed.description or "")
+            for embed in group
+        )
+        assert total <= 6000
+
+
+async def test_draw_uses_persisted_facts_when_commit_is_uncertain() -> None:
+    from src.lottery.models import DrawOutcome
+    from src.lottery.repository import DrawFacts
+
+    event = make_event(lifecycle=LotteryLifecycle.DRAWING)
+
+    class Repository:
+        def __init__(self) -> None:
+            self.fail_calls = 0
+
+        async def claim_draw(
+            self,
+            _lottery_id: int,
+            _now: datetime.datetime,
+            _token: str,
+            max_attempts: int | None = None,
+        ) -> bool:
+            return True
+
+        async def get_event(self, _lottery_id: int) -> LotteryEvent:
+            return event
+
+        async def load_draw_inputs(self, _lottery_id: int) -> Any:
+            raise RuntimeError("提交结果不确定")
+
+        async def load_draw_facts(self, _lottery_id: int) -> Any:
+            return DrawFacts(
+                lifecycle=LotteryLifecycle.DRAWN,
+                outcome=DrawOutcome.SUCCESS,
+                winners=(99,),
+                delivery_count=1,
+            )
+
+        async def fail_draw(self, *_args: Any) -> Any:
+            self.fail_calls += 1
+            return False, 1
+
+    repository = Repository()
+    service = make_service(repository)
+
+    report = await service.draw_once(1)
+
+    assert report is not None and report.committed is True
+    assert report.winners == (99,)
+    assert repository.fail_calls == 0
+
+
+async def test_draw_deadline_covers_input_reads() -> None:
+    event = make_event(lifecycle=LotteryLifecycle.DRAWING)
+
+    class Repository:
+        def __init__(self) -> None:
+            self.fail_calls = 0
+
+        async def claim_draw(
+            self,
+            _lottery_id: int,
+            _now: datetime.datetime,
+            _token: str,
+            max_attempts: int | None = None,
+        ) -> bool:
+            return True
+
+        async def get_event(self, _lottery_id: int) -> LotteryEvent:
+            return event
+
+        async def load_draw_inputs(self, _lottery_id: int) -> Any:
+            await asyncio.sleep(1.0)
+            raise AssertionError("不应完成读取")
+
+        async def fail_draw(self, *_args: Any) -> Any:
+            self.fail_calls += 1
+            return False, 1
+
+    repository = Repository()
+    service = LotteryService(
+        repository,  # type: ignore[arg-type]
+        lambda: SimpleNamespace(
+            delivery_attempts=3,
+            delivery_concurrency=2,
+            delivery_send_timeout=1.0,
+            retry_initial=1.0,
+            retry_max=10.0,
+            draw_attempts=3,
+            draw_timeout=0.05,
+            preview_ttl=3600.0,
+            preview_limit=10,
+        ),
+        clock=lambda: datetime.datetime(
+            2026, 4, 1, 12, 0, tzinfo=UTC_PLUS_8
+        ),
+    )
+
+    with pytest.raises(RuntimeError):
+        await service.draw_once(1)
+
+    assert repository.fail_calls == 1

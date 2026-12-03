@@ -44,6 +44,7 @@ EVENT_COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec("draw_committed_at", "DATETIME DEFAULT NULL"),
     ColumnSpec("finished_at", "DATETIME DEFAULT NULL"),
     ColumnSpec("retry_count", "INT NOT NULL DEFAULT 0"),
+    ColumnSpec("draw_attempt", "INT NOT NULL DEFAULT 0"),
     ColumnSpec("next_retry_at", "DATETIME DEFAULT NULL"),
     ColumnSpec("error_code", "VARCHAR(64) DEFAULT NULL"),
     ColumnSpec("error_stage", "VARCHAR(32) DEFAULT NULL"),
@@ -125,6 +126,7 @@ async def _create_base_tables(cursor: Any) -> None:
             draw_committed_at DATETIME DEFAULT NULL,
             finished_at DATETIME DEFAULT NULL,
             retry_count INT NOT NULL DEFAULT 0,
+            draw_attempt INT NOT NULL DEFAULT 0,
             next_retry_at DATETIME DEFAULT NULL,
             error_code VARCHAR(64) DEFAULT NULL,
             error_stage VARCHAR(32) DEFAULT NULL,
@@ -521,6 +523,7 @@ async def _create_deliveries_table(cursor: Any) -> None:
             part_index INT NOT NULL DEFAULT 0,
             winner_id BIGINT UNSIGNED DEFAULT NULL,
             prize_id BIGINT UNSIGNED DEFAULT NULL,
+            content MEDIUMTEXT DEFAULT NULL,
             status VARCHAR(32) NOT NULL DEFAULT 'pending',
             attempts INT NOT NULL DEFAULT 0,
             next_retry_at DATETIME DEFAULT NULL,
@@ -549,6 +552,11 @@ async def _ensure_delivery_columns(cursor: Any) -> None:
         await cursor.execute(
             "ALTER TABLE lottery_deliveries "
             "ADD COLUMN claimed_at DATETIME DEFAULT NULL"
+        )
+    if not await _column_exists(cursor, "lottery_deliveries", "content"):
+        await cursor.execute(
+            "ALTER TABLE lottery_deliveries "
+            "ADD COLUMN content MEDIUMTEXT DEFAULT NULL"
         )
 
 

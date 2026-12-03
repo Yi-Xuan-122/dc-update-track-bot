@@ -657,7 +657,7 @@ async def test_fail_draw_permanent_marks_error_outcome() -> None:
         for sql, params in cursor.executed
         if "draw_outcome = %s" in sql
     )
-    assert update[1][4] == "failed"
+    assert update[1][5] == "failed"
 
 
 async def test_fail_draw_transient_schedules_retry() -> None:
@@ -686,4 +686,159 @@ async def test_fail_draw_transient_schedules_retry() -> None:
         for sql, params in cursor.executed
         if "next_retry_at = %s" in sql
     )
-    assert update[1][1] == datetime.datetime(2026, 4, 1, 4, 0, 5)
+    assert update[1][2] == datetime.datetime(2026, 4, 1, 4, 0, 5)
+
+
+async def test_drawn_delivery_starts_committed_plan_without_insert() -> None:
+    row = make_event_row(status="drawn")
+    cursor = ScriptedCursor(
+        True, one_results=[row, {"delivery_count": 2}]
+    )
+    repository, _database = make_repo(cursor)
+
+    started = await repository.begin_delivery(
+        1, [make_spec("lottery:1:announcement:t20:99")]
+    )
+
+    assert started is True
+    assert not any(
+        "INSERT IGNORE INTO lottery_deliveries" in sql
+        for sql, _ in cursor.executed
+    )
+    update = next(
+        (sql, params)
+        for sql, params in cursor.executed
+        if "delivery_status = %s" in sql
+    )
+    assert update[1][0] == "processing"
+
+
+async def test_drawn_missing_plan_is_isolated_not_rebuilt() -> None:
+    row = make_event_row(status="drawn")
+    cursor = ScriptedCursor(True, one_results=[row, {"delivery_count": 0}])
+    repository, _database = make_repo(cursor)
+
+    started = await repository.begin_delivery(1, [make_spec()])
+
+    assert started is True
+    assert not any(
+        "INSERT IGNORE INTO lottery_deliveries" in sql
+        for sql, _ in cursor.executed
+    )
+    assert any(
+        "delivery_plan_missing" in str(params)
+        for _sql, params in cursor.executed
+    )
+
+
+async def test_begin_publish_rechecks_expiry_after_lock() -> None:
+    row = make_event_row(
+        preview_expires_at=datetime.datetime(2026, 4, 1, 4, 0)
+    )
+    cursor = ScriptedCursor(True, one_results=[row, {"prize_count": 1}])
+    repository, _database = make_repo(cursor)
+
+    with pytest.raises(LotteryConflict):
+        await repository.begin_publish(
+            1, 30, 1, utc8(11, 59), clock=lambda: utc8(12, 1)
+        )
+
+    assert not any(
+        "INSERT INTO lottery_deliveries" in sql
+        for sql, _ in cursor.executed
+    )
+
+
+async def test_update_preview_rechecks_expiry_after_lock() -> None:
+    row = make_event_row(
+        preview_expires_at=datetime.datetime(2026, 4, 1, 4, 0)
+    )
+    cursor = ScriptedCursor(True, one_results=[row])
+    repository, _database = make_repo(cursor)
+
+    with pytest.raises(LotteryConflict):
+        await repository.update_preview_config(
+            1,
+            30,
+            make_config(),
+            False,
+            now=utc8(11, 59),
+            clock=lambda: utc8(12, 1),
+        )
+
+    assert not any(
+        "UPDATE lottery_events" in sql for sql, _ in cursor.executed
+    )
+
+
+async def test_claim_draw_exhausts_persisted_attempt_budget() -> None:
+    row = make_event_row(
+        status="drawing",
+        retry_count=4,
+        draw_attempt=5,
+        claim_token="old",
+        draw_time=datetime.datetime(2026, 4, 1, 4, 0),
+        preview_expires_at=datetime.datetime(2026, 4, 2, 0, 0),
+    )
+    cursor = ScriptedCursor(True, one_results=[row])
+    repository, _ = make_repo(cursor)
+
+    claimed = await repository.claim_draw(
+        1, utc8(12), "new-token", max_attempts=5
+    )
+
+    assert claimed is False
+    assert any(
+        "draw_attempts_exhausted" in str(params)
+        for _sql, params in cursor.executed
+    )
+
+
+async def test_claim_draw_counts_interrupted_attempt() -> None:
+    row = make_event_row(
+        status="drawing",
+        retry_count=1,
+        draw_attempt=1,
+        claim_token="old",
+        draw_time=datetime.datetime(2026, 4, 1, 4, 0),
+        preview_expires_at=datetime.datetime(2026, 4, 2, 0, 0),
+    )
+    cursor = ScriptedCursor(True, one_results=[row])
+    repository, _database = make_repo(cursor)
+
+    claimed = await repository.claim_draw(
+        1, utc8(12), "new-token", max_attempts=5
+    )
+
+    assert claimed is True
+    update = next(
+        (sql, params)
+        for sql, params in cursor.executed
+        if "claim_token = %s" in sql and "draw_attempt = %s" in sql
+    )
+    assert update[1][1] == 2
+
+
+async def test_next_wake_at_ignores_entry_publication() -> None:
+    cursor = ScriptedCursor(False, one_results=[(None,)])
+    repository, _database = make_repo(cursor)
+
+    await repository.next_wake_at(120.0)
+
+    sql = cursor.executed[0][0]
+    assert "delivery_type IN" in sql
+
+
+async def test_isolate_stale_entry_publication_keeps_lifecycle() -> None:
+    row = make_event_row(status="active")
+    cursor = ScriptedCursor(True, one_results=[row], write_rowcount=1)
+    repository, _database = make_repo(cursor)
+
+    isolated = await repository.isolate_stale_entry_publication(1, utc8(12))
+
+    assert isolated is True
+    assert not any(
+        "SET status = %s, state_version = state_version + 1" in sql
+        for sql, _ in cursor.executed
+    )
+

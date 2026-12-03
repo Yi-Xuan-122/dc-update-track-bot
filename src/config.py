@@ -125,6 +125,7 @@ class LotterySettings:
     preview_ttl: float = 3600.0
     draw_attempts: int = 5
     draw_concurrency: int = 2
+    # 单次开奖尝试中除最终提交外的执行预算。
     draw_timeout: float = 120.0
     delivery_attempts: int = 5
     delivery_concurrency: int = 8

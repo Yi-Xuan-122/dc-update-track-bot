@@ -14,6 +14,7 @@ import discord
 from discord import app_commands
 
 from src.config import get_config
+from src.lottery.access import build_channel_access_checker
 from src.lottery.models import (
     DrawOutcome,
     LotteryConfigError,
@@ -86,13 +87,44 @@ def _is_admin(interaction: discord.Interaction) -> bool:
 
 
 MAX_EMBED_TEXT_LENGTH = 5200
+# Discord 单条消息内全部 Embed 的合计文本上限。
+MAX_MESSAGE_EMBED_TEXT_LENGTH = 6000
+MAX_EMBEDS_PER_MESSAGE = 10
 
 
 def _embed_text_length(embed: discord.Embed) -> int:
     total = len(embed.title or "") + len(embed.description or "")
+    if embed.footer and embed.footer.text:
+        total += len(embed.footer.text)
+    if embed.author and embed.author.name:
+        total += len(embed.author.name)
     for field in embed.fields:
         total += len(field.name or "") + len(field.value or "")
     return total
+
+
+def group_embeds_by_message(
+    embeds: list[discord.Embed],
+) -> list[list[discord.Embed]]:
+    """按单条消息的 Embed 数量与合计文本容量分组。"""
+
+    groups: list[list[discord.Embed]] = []
+    current: list[discord.Embed] = []
+    current_length = 0
+    for embed in embeds:
+        length = _embed_text_length(embed)
+        if current and (
+            len(current) >= MAX_EMBEDS_PER_MESSAGE
+            or current_length + length > MAX_MESSAGE_EMBED_TEXT_LENGTH
+        ):
+            groups.append(current)
+            current = []
+            current_length = 0
+        current.append(embed)
+        current_length += length
+    if current:
+        groups.append(current)
+    return groups
 
 
 def _build_query_base_embed(
@@ -184,13 +216,6 @@ def build_query_embeds(
             else f"中奖结果 ({index}/{len(chunks)})"
         )
         if current_length + len(name) + len(chunk) > MAX_EMBED_TEXT_LENGTH:
-            if len(embeds) >= 10:
-                current.add_field(
-                    name="中奖结果",
-                    value="结果过多，请缩小查询范围后重试。",
-                    inline=False,
-                )
-                break
             current = discord.Embed(
                 title=f"抽奖查询 - {title} (续 {len(embeds) + 1})",
                 color=discord.Color.blue(),
@@ -378,11 +403,13 @@ async def query_lottery(
     try:
         service = get_service(interaction.client)
         is_admin = _is_admin(interaction)
+        checker = build_channel_access_checker(interaction)
         query = await service.query(
             lottery_id_int,
             interaction.user.id,
             is_admin,
             guild_id=interaction.guild_id,
+            can_access_channel=checker,
         )
     except LotteryConfigError as exc:
         await interaction.followup.send(f"❌ {exc}", ephemeral=True)
@@ -395,27 +422,11 @@ async def query_lottery(
         )
         await interaction.followup.send("❌ 查询失败，请稍后再试。", ephemeral=True)
         return
-    if not is_admin and query.event.creator_id != interaction.user.id:
-        guild = interaction.guild
-        channel = None
-        if guild is not None:
-            channel = guild.get_channel(query.event.channel_id)
-            if channel is None:
-                channel = guild.get_channel_or_thread(query.event.channel_id)
-        member = interaction.user
-        if (
-            channel is None
-            or not isinstance(member, discord.Member)
-            or not channel.permissions_for(member).view_channel
-        ):
-            await interaction.followup.send(
-                "❌ 抽奖不存在或无权查询。", ephemeral=True
-            )
-            return
     embeds = build_query_embeds(
         service, query, interaction.user.id, is_admin
     )
-    await interaction.followup.send(embeds=embeds)
+    for group in group_embeds_by_message(embeds):
+        await interaction.followup.send(embeds=group)
 
 
 @lottery_group.command(name="列表", description="分页查看抽奖列表")
@@ -447,6 +458,7 @@ async def list_lottery(
             guild_id=interaction.guild_id,
             limit=limit,
             offset=offset,
+            can_access_channel=build_channel_access_checker(interaction),
         )
     except Exception:
         log.exception(

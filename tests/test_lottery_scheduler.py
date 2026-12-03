@@ -37,6 +37,11 @@ class ScanRepository(RecoveryRepository):
     ) -> list[int]:
         return []
 
+    async def list_stale_entry_publication_ids(
+        self, _now: Any, _seconds: float, _limit: int
+    ) -> list[int]:
+        return []
+
     async def list_due_draw_ids(self, _now: Any, _limit: int) -> list[int]:
         return []
 
@@ -134,3 +139,31 @@ async def test_wake_during_scan_is_not_lost() -> None:
     scheduler = WakeScheduler(bot, service, clock=now)  # type: ignore[arg-type]
 
     await asyncio.wait_for(scheduler._run(), timeout=1.0)
+
+
+async def test_run_once_isolates_stale_entry_publications() -> None:
+    class EntryRepository(ScanRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.isolated: list[int] = []
+
+        async def list_stale_entry_publication_ids(
+            self, _now: Any, _seconds: float, _limit: int
+        ) -> list[int]:
+            return [7]
+
+        async def isolate_stale_entry_publication(
+            self, lottery_id: int, _now: Any
+        ) -> bool:
+            self.isolated.append(lottery_id)
+            return True
+
+    repository = EntryRepository()
+    scheduler = LotteryScheduler(
+        FakeBot(), ScanService(repository), clock=now  # type: ignore[arg-type]
+    )
+
+    worked = await scheduler.run_once()
+
+    assert worked is True
+    assert repository.isolated == [7]

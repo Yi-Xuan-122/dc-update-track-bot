@@ -57,9 +57,9 @@ _EVENT_COLUMNS = (
     "allow_repeat, random_mode, prize_hosting_enabled, draw_type, "
     "draw_duration_minutes, draw_time, preview_expires_at, question_payload, "
     "draw_outcome, delivery_status, actual_random_mode, state_version, "
-    "config_version, retry_count, next_retry_at, error_code, error_stage, "
-    "error_message, published_at, draw_started_at, draw_committed_at, "
-    "finished_at, claim_token, claim_version, data_origin"
+    "config_version, retry_count, draw_attempt, next_retry_at, error_code, "
+    "error_stage, error_message, published_at, draw_started_at, "
+    "draw_committed_at, finished_at, claim_token, claim_version, data_origin"
 )
 
 LEGACY_ORIGIN = "legacy"
@@ -131,6 +131,24 @@ class DrawInputs:
 
 
 @dataclass(frozen=True)
+class DrawFacts:
+    """开奖结果在数据库中的事实，用于区分可重试失败与已提交结果。"""
+
+    lifecycle: LotteryLifecycle
+    outcome: DrawOutcome
+    winners: tuple[int, ...]
+    delivery_count: int
+
+    @property
+    def committed(self) -> bool:
+        return self.lifecycle in {
+            LotteryLifecycle.DRAWN,
+            LotteryLifecycle.DELIVERING,
+            LotteryLifecycle.FINISHED,
+        }
+
+
+@dataclass(frozen=True)
 class DeliveryTask:
     delivery_id: int
     lottery_id: int
@@ -142,6 +160,7 @@ class DeliveryTask:
     prize_id: int | None
     attempts: int
     claim_token: str = ""
+    content: str | None = None
 
 
 @dataclass(frozen=True)
@@ -189,6 +208,17 @@ def persist_time(value: datetime.datetime | None) -> datetime.datetime | None:
     if value.tzinfo is None:
         return value
     return value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def locked_time(
+    now: datetime.datetime, clock: Callable[[], datetime.datetime] | None
+) -> datetime.datetime:
+    """取得行锁后重新取时；未注入时钟时保留调用方时间。"""
+
+    value = clock() if clock is not None else now
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC_PLUS_8)
+    return value.astimezone(UTC_PLUS_8)
 
 
 class LotteryRepository:
@@ -361,12 +391,14 @@ class LotteryRepository:
         prize_hosting_enabled: bool,
         *,
         now: datetime.datetime,
+        clock: Callable[[], datetime.datetime] | None = None,
     ) -> None:
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             self._require_lifecycle(row, LotteryLifecycle.PREVIEW, "只有预览状态可修改。")
-            self._require_preview_not_expired(row, now)
+            locked = locked_time(now, clock)
+            self._require_preview_not_expired(row, locked)
             legacy = row_is_legacy(row)
             await cursor.execute(
                 """
@@ -416,6 +448,7 @@ class LotteryRepository:
         prize_texts: Sequence[str],
         *,
         now: datetime.datetime,
+        clock: Callable[[], datetime.datetime] | None = None,
     ) -> int:
         if not prize_texts:
             raise LotteryConflict("没有需要添加的奖品。")
@@ -423,7 +456,7 @@ class LotteryRepository:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             self._require_lifecycle(row, LotteryLifecycle.PREVIEW, "只有预览状态可修改奖品。")
-            self._require_preview_not_expired(row, now)
+            self._require_preview_not_expired(row, locked_time(now, clock))
             await cursor.execute(
                 "SELECT COUNT(*) AS prize_count FROM lottery_prizes "
                 "WHERE lottery_id = %s",
@@ -457,6 +490,7 @@ class LotteryRepository:
         prize_ids: Sequence[int],
         *,
         now: datetime.datetime,
+        clock: Callable[[], datetime.datetime] | None = None,
     ) -> int:
         if not prize_ids:
             raise LotteryConflict("没有需要删除的奖品。")
@@ -464,7 +498,7 @@ class LotteryRepository:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             self._require_lifecycle(row, LotteryLifecycle.PREVIEW, "只有预览状态可修改奖品。")
-            self._require_preview_not_expired(row, now)
+            self._require_preview_not_expired(row, locked_time(now, clock))
             placeholders = ",".join(["%s"] * len(prize_ids))
             await cursor.execute(
                 f"DELETE FROM lottery_prizes WHERE lottery_id = %s "
@@ -561,16 +595,19 @@ class LotteryRepository:
         creator_id: int,
         expected_config_version: int | None,
         now: datetime.datetime,
+        *,
+        clock: Callable[[], datetime.datetime] | None = None,
     ) -> PublishIntent:
         """在事务内重新校验发布条件并写入发布意图。
 
-        奖品数量、配置版本、预览有效期和开奖时间都以当前事务读取的
-        记录为准，避免使用事务外的陈旧快照。
+        奖品数量、配置版本、预览有效期和开奖时间都以取得 event 行锁后的
+        当前时间与事务读取的记录为准，避免使用事务外的陈旧快照。
         """
 
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
+            locked = locked_time(now, clock)
             current = LotteryLifecycle(str(row["status"]))
             if current not in {LotteryLifecycle.PREVIEW, LotteryLifecycle.ACTIVE}:
                 raise LotteryConflict("当前抽奖无法发布参与入口。")
@@ -591,17 +628,17 @@ class LotteryRepository:
                 raise LotteryConflict("奖品数量必须大于或等于中奖人数。")
             if current is LotteryLifecycle.PREVIEW:
                 expires = stored_event_time(row, "preview_expires_at")
-                if expires is None or expires <= now:
+                if expires is None or expires <= locked:
                     raise LotteryConflict("预览已过期，请重新创建抽奖。")
                 draw_type = str(row.get("draw_type") or "fixed")
                 if draw_type == "duration":
                     duration = row.get("draw_duration_minutes")
                     if duration is None or int(duration) <= 0:
                         raise LotteryConflict("相对开奖时长配置缺失。")
-                    draw_time = now + datetime.timedelta(minutes=int(duration))
+                    draw_time = locked + datetime.timedelta(minutes=int(duration))
                 else:
                     draw_time = stored_event_time(row, "draw_time")
-                    if draw_time is None or draw_time <= now:
+                    if draw_time is None or draw_time <= locked:
                         raise LotteryConflict("固定开奖时间已早于当前时间。")
                 await self._set_lifecycle(
                     cursor,
@@ -617,24 +654,36 @@ class LotteryRepository:
                     "published_at = %s WHERE lottery_id = %s",
                     (
                         persist_event_time(draw_time, row_is_legacy(row)),
-                        persist_time(now),
+                        persist_time(locked),
                         lottery_id,
                     ),
                 )
             else:
                 draw_time = stored_event_time(row, "draw_time")
-                if draw_time is None or draw_time <= now:
+                if draw_time is None or draw_time <= locked:
                     raise LotteryConflict("开奖时间已过，无法新增参与入口。")
             await cursor.execute(
                 """
-                SELECT COALESCE(MAX(part_index), -1) + 1 AS next_index
+                SELECT COALESCE(MAX(part_index), -1) + 1 AS next_index,
+                       COALESCE(SUM(status IN (%s, %s, %s)), 0) AS active_count
                 FROM lottery_deliveries
                 WHERE lottery_id = %s AND delivery_type = %s
                 """,
-                (lottery_id, DeliveryType.ENTRY_PUBLICATION.value),
+                (
+                    DeliveryTaskState.PENDING.value,
+                    DeliveryTaskState.SENDING.value,
+                    DeliveryTaskState.RETRY_WAIT.value,
+                    lottery_id,
+                    DeliveryType.ENTRY_PUBLICATION.value,
+                ),
             )
             index_row = await cursor.fetchone()
-            entry_index = int(index_row["next_index"]) if index_row else 0
+            active_count = int((index_row or {}).get("active_count") or 0)
+            if active_count > 0:
+                raise LotteryConflict(
+                    "上一次参与入口发布尚未确认，请核实频道后重试。"
+                )
+            entry_index = int((index_row or {}).get("next_index") or 0)
             key = delivery_key(
                 lottery_id,
                 DeliveryType.ENTRY_PUBLICATION,
@@ -858,7 +907,11 @@ class LotteryRepository:
     # 开奖认领与原子提交
     # ------------------------------------------------------------------
     async def claim_draw(
-        self, lottery_id: int, now: datetime.datetime, token: str
+        self,
+        lottery_id: int,
+        now: datetime.datetime,
+        token: str,
+        max_attempts: int | None = None,
     ) -> bool:
         now_value = persist_time(now)
         if now_value is None:
@@ -885,6 +938,7 @@ class LotteryRepository:
                     UPDATE lottery_events
                     SET draw_started_at = %s, claim_token = %s,
                         claim_version = claim_version + 1, retry_count = 0,
+                        draw_attempt = 1,
                         next_retry_at = NULL, error_code = NULL,
                         error_stage = NULL, error_message = NULL
                     WHERE lottery_id = %s
@@ -896,14 +950,47 @@ class LotteryRepository:
                 next_retry = row.get("next_retry_at")
                 if isinstance(next_retry, datetime.datetime) and next_retry > now_value:
                     return False
+                # 进程中断或失败状态写入失败后再次认领，也必须消耗有限尝试预算。
+                attempts = max(
+                    int(row.get("draw_attempt") or 0),
+                    int(row.get("retry_count") or 0),
+                ) + 1
+                if max_attempts is not None and attempts > max_attempts:
+                    await self._set_lifecycle(
+                        cursor,
+                        lottery_id,
+                        LotteryLifecycle.DRAWING,
+                        LotteryLifecycle.ERROR,
+                        "draw_attempts_exhausted",
+                        "开奖尝试预算已耗尽",
+                        error_code="draw_attempts_exhausted",
+                        error_stage="draw",
+                    )
+                    await cursor.execute(
+                        """
+                        UPDATE lottery_events
+                        SET retry_count = %s, draw_attempt = %s,
+                            next_retry_at = NULL, claim_token = NULL,
+                            draw_outcome = %s
+                        WHERE lottery_id = %s
+                        """,
+                        (
+                            attempts,
+                            attempts,
+                            DrawOutcome.FAILED.value,
+                            lottery_id,
+                        ),
+                    )
+                    return False
                 await cursor.execute(
                     """
                     UPDATE lottery_events
                     SET claim_token = %s, claim_version = claim_version + 1,
+                        draw_attempt = %s,
                         next_retry_at = NULL, state_version = state_version + 1
                     WHERE lottery_id = %s
                     """,
-                    (token, lottery_id),
+                    (token, attempts, lottery_id),
                 )
                 await self._history(
                     cursor,
@@ -911,7 +998,7 @@ class LotteryRepository:
                     "draw_reclaimed",
                     LotteryLifecycle.DRAWING.value,
                     LotteryLifecycle.DRAWING.value,
-                    "重新取得开奖执行权",
+                    f"重新取得开奖执行权 attempt={attempts}",
                 )
                 return True
         return False
@@ -943,6 +1030,35 @@ class LotteryRepository:
                 for item in prize_rows
             ),
             entries=tuple(self._entry(item) for item in entry_rows),
+        )
+
+    async def load_draw_facts(self, lottery_id: int) -> DrawFacts:
+        """读取数据库中已持久化的开奖事实，不重新计算或分配。"""
+
+        placeholders = ",".join(["%s"] * len(DRAW_DELIVERY_TYPES))
+        async with self.database.transaction(dict_cursor=True) as cursor:
+            row = await self._require_event_row(cursor, lottery_id)
+            await cursor.execute(
+                "SELECT user_id FROM lottery_winners WHERE lottery_id = %s "
+                "ORDER BY winner_id",
+                (lottery_id,),
+            )
+            winner_rows = await cursor.fetchall()
+            await cursor.execute(
+                f"SELECT COUNT(*) AS delivery_count FROM lottery_deliveries "
+                f"WHERE lottery_id = %s AND delivery_type IN ({placeholders})",
+                (lottery_id, *DRAW_DELIVERY_TYPES),
+            )
+            delivery_row = await cursor.fetchone()
+        return DrawFacts(
+            lifecycle=LotteryLifecycle(str(row["status"])),
+            outcome=DrawOutcome(
+                str(row.get("draw_outcome") or DrawOutcome.PENDING.value)
+            ),
+            winners=tuple(int(item["user_id"]) for item in winner_rows),
+            delivery_count=(
+                int(delivery_row["delivery_count"]) if delivery_row else 0
+            ),
         )
 
     async def commit_draw(
@@ -1007,8 +1123,8 @@ class LotteryRepository:
                     """
                     INSERT IGNORE INTO lottery_deliveries (
                         lottery_id, delivery_type, dedupe_key, target_id,
-                        part_index, winner_id, prize_id, status, attempts
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0)
+                        part_index, winner_id, prize_id, content, status, attempts
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0)
                     """,
                     (
                         lottery_id,
@@ -1018,6 +1134,7 @@ class LotteryRepository:
                         spec.part_index,
                         spec.winner_id,
                         spec.prize_id,
+                        spec.content,
                         DeliveryTaskState.PENDING.value,
                     ),
                 )
@@ -1074,7 +1191,10 @@ class LotteryRepository:
                 return False, int(row.get("retry_count") or 0)
             if str(row.get("claim_token") or "") != token:
                 return False, int(row.get("retry_count") or 0)
-            attempts = int(row.get("retry_count") or 0) + 1
+            attempts = max(
+                int(row.get("draw_attempt") or 0),
+                int(row.get("retry_count") or 0) + 1,
+            )
             if permanent or attempts >= max_attempts:
                 await self._set_lifecycle(
                     cursor,
@@ -1089,13 +1209,15 @@ class LotteryRepository:
                 await cursor.execute(
                     """
                     UPDATE lottery_events
-                    SET retry_count = %s, next_retry_at = NULL,
+                    SET retry_count = %s, draw_attempt = %s,
+                        next_retry_at = NULL,
                         claim_token = NULL, error_code = %s,
                         error_stage = %s, error_message = %s,
                         draw_outcome = %s
                     WHERE lottery_id = %s
                     """,
                     (
+                        attempts,
                         attempts,
                         error_code,
                         error_stage,
@@ -1112,11 +1234,13 @@ class LotteryRepository:
             await cursor.execute(
                 """
                 UPDATE lottery_events
-                SET retry_count = %s, next_retry_at = %s, claim_token = NULL,
+                SET retry_count = %s, draw_attempt = %s,
+                    next_retry_at = %s, claim_token = NULL,
                     error_code = %s, error_stage = %s, error_message = %s
                 WHERE lottery_id = %s
                 """,
                 (
+                    attempts,
                     attempts,
                     next_retry,
                     error_code,
@@ -1181,30 +1305,22 @@ class LotteryRepository:
     # 持久化交付
     # ------------------------------------------------------------------
     async def begin_delivery(
-        self, lottery_id: int, specs: Sequence[DeliverySpec]
+        self,
+        lottery_id: int,
+        specs: Sequence[DeliverySpec] | None = None,
     ) -> bool:
-        """开始已提交的交付计划；重复扫描不重复初始化。"""
+        """开始已提交的交付计划；重复扫描不重复初始化。
+
+        specs 参数仅为调用兼容保留，交付阶段不得用它插入或扩展记录。
+        """
 
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             current = LotteryLifecycle(str(row["status"]))
-            if current is LotteryLifecycle.DRAWN:
-                await self._insert_delivery_specs(cursor, lottery_id, specs)
-                await self._set_lifecycle(
-                    cursor,
-                    lottery_id,
-                    LotteryLifecycle.DRAWN,
-                    LotteryLifecycle.DELIVERING,
-                    "delivery_started",
-                    "开始执行交付计划",
-                )
-                await cursor.execute(
-                    "UPDATE lottery_events SET delivery_status = %s "
-                    "WHERE lottery_id = %s",
-                    (DeliveryStatus.PROCESSING.value, lottery_id),
-                )
-                return True
-            if current is not LotteryLifecycle.DELIVERING:
+            if current not in {
+                LotteryLifecycle.DRAWN,
+                LotteryLifecycle.DELIVERING,
+            }:
                 return False
             placeholders = ",".join(["%s"] * len(DRAW_DELIVERY_TYPES))
             await cursor.execute(
@@ -1214,10 +1330,59 @@ class LotteryRepository:
             )
             count_row = await cursor.fetchone()
             existing = int(count_row["delivery_count"]) if count_row else 0
-            if existing > 0 or not specs:
-                return False
-            # 兼容旧库中已进入 DELIVERING 但尚无交付计划的历史记录。
-            await self._insert_delivery_specs(cursor, lottery_id, specs)
+            if current is LotteryLifecycle.DELIVERING:
+                if existing > 0:
+                    return False
+                await cursor.execute(
+                    "UPDATE lottery_events SET delivery_status = %s, "
+                    "error_code = 'delivery_plan_missing', "
+                    "error_stage = 'delivery', error_message = %s "
+                    "WHERE lottery_id = %s",
+                    (
+                        DeliveryStatus.FAILED.value,
+                        "已进入交付阶段但缺少交付计划",
+                        lottery_id,
+                    ),
+                )
+                await self._history(
+                    cursor,
+                    lottery_id,
+                    "delivery_plan_missing",
+                    LotteryLifecycle.DELIVERING.value,
+                    LotteryLifecycle.DELIVERING.value,
+                    "已进入交付阶段但缺少交付计划，未自动重建",
+                )
+                return True
+            if existing <= 0:
+                # 历史异常记录缺少已提交计划，不重建内容，直接进入可核实的终态。
+                await self._set_lifecycle(
+                    cursor,
+                    lottery_id,
+                    LotteryLifecycle.DRAWN,
+                    LotteryLifecycle.DELIVERING,
+                    "delivery_plan_missing",
+                    "缺少已提交交付计划，未自动重建",
+                    error_code="delivery_plan_missing",
+                    error_stage="delivery",
+                )
+                await cursor.execute(
+                    "UPDATE lottery_events SET delivery_status = %s, "
+                    "error_message = %s WHERE lottery_id = %s",
+                    (
+                        DeliveryStatus.FAILED.value,
+                        "缺少已提交交付计划，未自动重建",
+                        lottery_id,
+                    ),
+                )
+                return True
+            await self._set_lifecycle(
+                cursor,
+                lottery_id,
+                LotteryLifecycle.DRAWN,
+                LotteryLifecycle.DELIVERING,
+                "delivery_started",
+                "开始执行已提交交付计划",
+            )
             await cursor.execute(
                 "UPDATE lottery_events SET delivery_status = %s "
                 "WHERE lottery_id = %s",
@@ -1294,6 +1459,11 @@ class LotteryRepository:
                         ),
                         attempts=int(row["attempts"]) + 1,
                         claim_token=claim_token,
+                        content=(
+                            str(row["content"])
+                            if row.get("content") is not None
+                            else None
+                        ),
                     )
                 )
         return claimed
@@ -1509,6 +1679,85 @@ class LotteryRepository:
             )
         return True
 
+    async def list_stale_entry_publication_ids(
+        self,
+        now: datetime.datetime,
+        stale_seconds: float,
+        limit: int,
+    ) -> list[int]:
+        """查找不属于 PUBLISHING 事件的残留入口发布记录。"""
+
+        threshold = persist_time(now)
+        if threshold is None:
+            return []
+        threshold = threshold - datetime.timedelta(seconds=stale_seconds)
+        async with self.database.transaction() as cursor:
+            await cursor.execute(
+                """
+                SELECT DISTINCT d.lottery_id
+                FROM lottery_deliveries d
+                JOIN lottery_events e ON e.lottery_id = d.lottery_id
+                WHERE d.delivery_type = %s
+                  AND d.status IN (%s, %s, %s)
+                  AND e.status <> %s
+                  AND COALESCE(d.claimed_at, d.updated_at, d.created_at) <= %s
+                ORDER BY d.lottery_id LIMIT %s
+                """,
+                (
+                    DeliveryType.ENTRY_PUBLICATION.value,
+                    DeliveryTaskState.PENDING.value,
+                    DeliveryTaskState.SENDING.value,
+                    DeliveryTaskState.RETRY_WAIT.value,
+                    LotteryLifecycle.PUBLISHING.value,
+                    threshold,
+                    limit,
+                ),
+            )
+            rows = await cursor.fetchall()
+        return [int(row[0]) for row in rows]
+
+    async def isolate_stale_entry_publication(
+        self, lottery_id: int, now: datetime.datetime
+    ) -> bool:
+        """隔离 ACTIVE 等状态下遗留的入口发布，不改变抽奖生命周期。"""
+
+        async with self.database.transaction(dict_cursor=True) as cursor:
+            row = await self._event_row(cursor, lottery_id, lock=True)
+            if row is None:
+                return False
+            current = str(row["status"])
+            if current == LotteryLifecycle.PUBLISHING.value:
+                return False
+            await cursor.execute(
+                """
+                UPDATE lottery_deliveries
+                SET status = %s, error_code = 'publish_outcome_unknown',
+                    error_message = '入口发布结果需人工核实',
+                    next_retry_at = NULL
+                WHERE lottery_id = %s AND delivery_type = %s
+                  AND status IN (%s, %s, %s)
+                """,
+                (
+                    DeliveryTaskState.UNKNOWN.value,
+                    lottery_id,
+                    DeliveryType.ENTRY_PUBLICATION.value,
+                    DeliveryTaskState.PENDING.value,
+                    DeliveryTaskState.SENDING.value,
+                    DeliveryTaskState.RETRY_WAIT.value,
+                ),
+            )
+            if int(cursor.rowcount or 0) == 0:
+                return False
+            await self._history(
+                cursor,
+                lottery_id,
+                "entry_publication_isolated",
+                current,
+                current,
+                "入口发布长时间未确认，已隔离",
+            )
+        return True
+
 
     # ------------------------------------------------------------------
     # 查询
@@ -1595,7 +1844,7 @@ class LotteryRepository:
                     UPDATE lottery_events
                     SET error_code = NULL, error_stage = NULL,
                         error_message = NULL, claim_token = NULL,
-                        retry_count = 0, draw_outcome = %s,
+                        retry_count = 0, draw_attempt = 0, draw_outcome = %s,
                         draw_started_at = NULL, draw_committed_at = NULL,
                         finished_at = NULL, delivery_status = %s,
                         next_retry_at = %s
@@ -1638,7 +1887,7 @@ class LotteryRepository:
                 UPDATE lottery_events
                 SET error_code = NULL, error_stage = NULL,
                     error_message = NULL, claim_token = NULL,
-                    retry_count = 0, draw_outcome = %s,
+                    retry_count = 0, draw_attempt = 0, draw_outcome = %s,
                     draw_started_at = NULL, draw_committed_at = NULL,
                     finished_at = NULL, delivery_status = %s,
                     published_at = NULL, next_retry_at = NULL,
@@ -1821,11 +2070,13 @@ class LotteryRepository:
                     SELECT MIN(COALESCE(next_retry_at, UTC_TIMESTAMP()))
                     FROM lottery_deliveries
                     WHERE status IN (%s, %s)
+                      AND delivery_type IN (%s, %s, %s)
                     UNION ALL
                     SELECT MIN(DATE_ADD(claimed_at, INTERVAL %s SECOND))
                     FROM lottery_deliveries
                     WHERE status = %s
                       AND claimed_at IS NOT NULL
+                      AND delivery_type IN (%s, %s, %s)
                     UNION ALL
                     SELECT MIN({preview_expression})
                     FROM lottery_events
@@ -1839,8 +2090,10 @@ class LotteryRepository:
                     LotteryLifecycle.DRAWING.value,
                     DeliveryTaskState.PENDING.value,
                     DeliveryTaskState.RETRY_WAIT.value,
+                    *DRAW_DELIVERY_TYPES,
                     max(0, int(stale_sending_seconds)),
                     DeliveryTaskState.SENDING.value,
+                    *DRAW_DELIVERY_TYPES,
                     LotteryLifecycle.PREVIEW.value,
                 ),
             )
@@ -1853,35 +2106,6 @@ class LotteryRepository:
     # ------------------------------------------------------------------
     # 内部辅助
     # ------------------------------------------------------------------
-    async def _insert_delivery_specs(
-        self,
-        cursor: Any,
-        lottery_id: int,
-        specs: Sequence[DeliverySpec],
-    ) -> int:
-        inserted = 0
-        for spec in specs:
-            await cursor.execute(
-                """
-                INSERT IGNORE INTO lottery_deliveries (
-                    lottery_id, delivery_type, dedupe_key, target_id,
-                    part_index, winner_id, prize_id, status, attempts
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0)
-                """,
-                (
-                    lottery_id,
-                    spec.delivery_type.value,
-                    spec.dedupe_key,
-                    spec.target_id,
-                    spec.part_index,
-                    spec.winner_id,
-                    spec.prize_id,
-                    DeliveryTaskState.PENDING.value,
-                ),
-            )
-            inserted += int(cursor.rowcount or 0)
-        return inserted
-
     @staticmethod
     def _require_preview_not_expired(
         row: Mapping[str, Any], now: datetime.datetime

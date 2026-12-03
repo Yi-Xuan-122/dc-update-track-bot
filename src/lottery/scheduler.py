@@ -186,6 +186,27 @@ class LotteryScheduler:
                 )
                 self._record_failure("publish_isolate_failed")
 
+        stale_entries = await repository.list_stale_entry_publication_ids(
+            now, STALE_PUBLISH_SECONDS, batch
+        )
+        for lottery_id in stale_entries:
+            try:
+                worked |= await repository.isolate_stale_entry_publication(
+                    lottery_id, now
+                )
+                log.warning(
+                    "抽奖入口发布长时间未确认，已隔离遗留记录 lottery=%s",
+                    lottery_id,
+                    extra={"event": "lottery_entry_publication_isolated"},
+                )
+            except Exception:
+                log.exception(
+                    "隔离遗留入口发布失败 lottery=%s",
+                    lottery_id,
+                    extra={"event": "lottery_entry_publication_isolate_failed"},
+                )
+                self._record_failure("entry_publication_isolate_failed")
+
         due_ids = await repository.list_due_draw_ids(now, batch)
         retry_ids = await repository.list_retry_draw_ids(now, batch)
         draw_ids = list(dict.fromkeys([*due_ids, *retry_ids]))

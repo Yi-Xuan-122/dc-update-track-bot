@@ -282,8 +282,8 @@ class PrizeAssignment:
 class DeliverySpec:
     """待发送的一份交付任务。
 
-    content 只存在于内存；数据库仅保存稳定业务键与状态，重启后按已提交
-    结果重新渲染，避免重复分配奖品或改变分片编号。
+    content 在开奖事务内与交付计划一并持久化；交付阶段只读取该正文，
+    不重新生成分片，避免重启或规则变化改变已提交的业务内容。
     """
 
     dedupe_key: str
@@ -321,6 +321,7 @@ class LotteryEvent:
     state_version: int = 0
     config_version: int = 1
     retry_count: int = 0
+    draw_attempt: int = 0
     error_code: str | None = None
     error_stage: str | None = None
     data_origin: str = "native"
@@ -377,6 +378,7 @@ class LotteryEvent:
             state_version=int(row.get("state_version", 0) or 0),
             config_version=int(row.get("config_version", 1) or 1),
             retry_count=int(row.get("retry_count", 0) or 0),
+            draw_attempt=int(row.get("draw_attempt", 0) or 0),
             error_code=row.get("error_code"),
             error_stage=row.get("error_stage"),
             data_origin=origin,
