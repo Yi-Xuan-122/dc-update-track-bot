@@ -65,6 +65,10 @@ class SearxngTool(BaseTool):
     def required_parameters(self):
         return ["query"]
 
+    @property
+    def concurrent_safe(self):
+        return True
+
     async def execute(
         self,
         query: str,

@@ -109,6 +109,7 @@ class OpenAIProvider(BaseProvider):
             return [{"role": "system", "content": message.text()}]
         if message.role is Role.TOOL:
             items: list[dict[str, Any]] = []
+            image_content: list[dict[str, Any]] = []
             for result in message.tool_results():
                 items.append(
                     {
@@ -117,7 +118,6 @@ class OpenAIProvider(BaseProvider):
                         "content": result.content,
                     }
                 )
-                image_content: list[dict[str, Any]] = []
                 for image in result.images:
                     if image.data is not None:
                         encoded = base64.b64encode(image.data).decode("ascii")
@@ -129,15 +129,17 @@ class OpenAIProvider(BaseProvider):
                     image_content.append(
                         {"type": "image_url", "image_url": {"url": url}}
                     )
-                if image_content:
-                    image_content.insert(
-                        0,
-                        {
-                            "type": "text",
-                            "text": f"Tool {result.name} returned image content.",
-                        },
-                    )
-                    items.append({"role": "user", "content": image_content})
+            # 所有 tool 消息必须连续跟随 assistant 的 tool_calls；图片
+            # 作为后续独立 user 消息，不得插在 tool 消息之间。
+            if image_content:
+                image_content.insert(
+                    0,
+                    {
+                        "type": "text",
+                        "text": "Tool returned image content.",
+                    },
+                )
+                items.append({"role": "user", "content": image_content})
             return items
         if message.role is Role.ASSISTANT:
             payload: dict[str, Any] = {"role": "assistant"}

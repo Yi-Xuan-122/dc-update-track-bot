@@ -36,6 +36,13 @@ class summarizerCog(commands.Cog):
             self.llm = None
             logging.error(f"Failed to load Summary Cog: {e}")
 
+    def update_config(self, config: AppConfig) -> None:
+        """L1 快照更新：保留 LLM 代际，只刷新提示词与业务参数。"""
+
+        self.config = config
+        if self.llm is not None:
+            self.prompt = read_text(config.summary.prompt_file)
+
     async def close(self):
         if self.llm is not None:
             await self.llm.close()

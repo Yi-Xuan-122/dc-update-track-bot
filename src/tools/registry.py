@@ -81,6 +81,7 @@ class ToolRegistry:
             allowed_in_dm=tool.allowed_in_dm,
             requires_admin=tool.requires_admin,
             required_permissions=tuple(tool.required_permissions),
+            concurrent_safe=tool.concurrent_safe,
         )
 
         async def handler(

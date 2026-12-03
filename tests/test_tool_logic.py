@@ -13,6 +13,8 @@ from src.tools.custom_parser import parse_custom_tool
 from src.tools.models import (
     ToolContext,
     ToolPolicy,
+    ToolResultRecord,
+    ToolStatus,
 )
 from src.tools.registry import ToolRegistrationError, ToolRegistry, _coerce_output
 
@@ -175,3 +177,16 @@ def test_image_decode_verification() -> None:
     _verify_image(buffer.getvalue(), "image/png")
     with pytest.raises(LLMError):
         _verify_image(b"not-an-image", "image/png")
+
+
+def test_tool_result_preserves_provider_call_id() -> None:
+    record = ToolResultRecord(
+        call_id="internal-1",
+        name="lookup",
+        status=ToolStatus.SUCCESS,
+        content="ok",
+        provider_id="native-1",
+    )
+    result = record.to_llm_result()
+    assert result.call_id == "internal-1"
+    assert result.provider_id == "native-1"

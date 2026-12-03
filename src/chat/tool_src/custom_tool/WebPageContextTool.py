@@ -47,6 +47,10 @@ class WebPageContextTool(BaseTool):
     def required_parameters(self):
         return ["url"]
 
+    @property
+    def concurrent_safe(self):
+        return True
+
     async def execute(self, url: str, max_length: int = 5000, **kwargs) -> dict:
         max_length = max(1, min(max_length, 20000))
         try:

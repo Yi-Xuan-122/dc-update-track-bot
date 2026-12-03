@@ -71,6 +71,7 @@ class HistoryService:
         self._channel_events: dict[int, deque[float]] = {}
         self._held_messages = 0
         self._fetch_times: deque[float] = deque(maxlen=settings.eta_samples)
+        self._last_channel_prune = 0.0
         self._started = False
         self._stopped = False
         self.started_at: float | None = None
@@ -114,6 +115,7 @@ class HistoryService:
         self._delayed.clear()
         self._per_user.clear()
         self._per_channel.clear()
+        self._channel_events.clear()
         self._inflight = 0
         self._held_messages = 0
         log.info("HistoryService 已停止", extra={"event": "history_stopped"})
@@ -122,12 +124,11 @@ class HistoryService:
         if not self._started or self._stopped:
             raise HistoryError("service_unavailable", "历史服务未运行")
         await self._authorize(request)
-        key = CheckpointKey.from_request(request)
-        cached = self.checkpoints.take(key)
-        if cached is not None and len(cached.messages) >= request.requested_count:
-            return list(cached.messages[: request.requested_count])
+        # 先完成准入，再原子取走 Checkpoint；配额拒绝不能消耗断点。
         self._acquire_quota(request)
         task = self._create_task(request)
+        key = CheckpointKey.from_request(request)
+        cached = self.checkpoints.take(key)
         if cached is not None:
             task.collected = list(cached.messages)
             task.cursor_before = cached.next_before_message_id
@@ -295,8 +296,18 @@ class HistoryService:
         heapq.heappush(self._delayed, (when, self._sequence, task.task_id))
         self._wake.set()
 
+    def _owns_task(self, task: HistoryTask, generation: int) -> bool:
+        """外部 await 返回后重新确认任务仍由当前租约持有。"""
+
+        return (
+            self._tasks.get(task.task_id) is task
+            and not task.is_terminal
+            and task.state is TaskState.RUNNING
+            and task.generation == generation
+        )
+
     async def _run_task(self, task: HistoryTask) -> None:
-        if task.is_terminal:
+        if self._tasks.get(task.task_id) is not task or task.is_terminal:
             return
         if self.clock() >= task.deadline:
             await self._finalize(
@@ -305,19 +316,44 @@ class HistoryService:
                 HistoryError("history_timeout", "任务超过总时限"),
             )
             return
-        task.transition(TaskState.RUNNING)
         try:
-            await self._fetch_slice(task)
+            task.transition(TaskState.RUNNING)
+        except Exception:
+            return
+        task.generation += 1
+        generation = task.generation
+        try:
+            # 每个执行边界重新授权；权限撤销后不再读取下一页。
+            await self._authorize(task.request)
+            if not self._owns_task(task, generation):
+                return
+            if self.clock() >= task.deadline:
+                await self._finalize(
+                    task,
+                    TaskState.TIMEOUT,
+                    HistoryError("history_timeout", "授权复核超过任务时限"),
+                )
+                return
+            await self._fetch_slice(task, generation)
         except asyncio.CancelledError:
-            await self._finalize(
-                task,
-                TaskState.CANCELLED,
-                HistoryError("cancelled", "任务被取消"),
-            )
+            if self._owns_task(task, generation):
+                await self._finalize(
+                    task,
+                    TaskState.CANCELLED,
+                    HistoryError("cancelled", "任务被取消"),
+                )
             raise
+        except HistoryError as exc:
+            if not self._owns_task(task, generation):
+                return
+            await self._finalize(task, TaskState.FAILED, exc)
         except FetchError as exc:
+            if not self._owns_task(task, generation):
+                return
             await self._handle_fetch_error(task, exc)
         except Exception:
+            if not self._owns_task(task, generation):
+                return
             log.exception(
                 "History 任务未预期失败 task=%s",
                 task.task_id,
@@ -329,29 +365,58 @@ class HistoryService:
                 HistoryError("internal_error", "历史任务内部错误"),
             )
 
-    async def _fetch_slice(self, task: HistoryTask) -> None:
+    async def _fetch_slice(self, task: HistoryTask, generation: int) -> None:
+        if not self._owns_task(task, generation):
+            return
         remaining = task.remaining()
         if remaining <= 0:
             await self._finalize(task, TaskState.COMPLETED, None)
             return
         wait = self._rate_limit_wait(task.request.channel_id)
         if wait > 0:
+            if self.clock() + wait >= task.deadline:
+                await self._finalize(
+                    task,
+                    TaskState.TIMEOUT,
+                    HistoryError("history_timeout", "限流等待超过任务时限"),
+                )
+                return
             task.transition(TaskState.RATE_LIMITED)
             self._schedule_delayed(task, self.clock() + wait)
             return
         limit = min(self.settings.history_page_size, remaining)
+        timeout = min(
+            self.settings.page_timeout,
+            max(0.0, task.deadline - self.clock()),
+        )
+        if timeout <= 0:
+            await self._finalize(
+                task,
+                TaskState.TIMEOUT,
+                HistoryError("history_timeout", "任务超过总时限"),
+            )
+            return
         started = self.clock()
         try:
             page = await asyncio.wait_for(
                 self.fetcher(task.request.channel_id, task.cursor_before, limit),
-                timeout=self.settings.page_timeout,
+                timeout=timeout,
             )
         except asyncio.TimeoutError as exc:
+            if not self._owns_task(task, generation):
+                return
             raise FetchError("page_timeout", retryable=True) from exc
         except FetchError:
+            if not self._owns_task(task, generation):
+                return
             raise
         except Exception as exc:
+            if not self._owns_task(task, generation):
+                return
             raise FetchError(str(exc), retryable=True) from exc
+        # Fetcher 的 await 可能跨越超时/取消；返回后不得再碰已终止任务。
+        if not self._owns_task(task, generation):
+            return
         self._fetch_times.append(self.clock() - started)
         messages = list(page)
         if not messages:
@@ -373,7 +438,9 @@ class HistoryService:
             )
             return
         if (
-            self._held_messages + len(fresh)
+            self._held_messages
+            + self.checkpoints.held_messages
+            + len(fresh)
             > self.settings.global_held_messages
         ):
             await self._finalize(
@@ -401,8 +468,22 @@ class HistoryService:
         self._ready.append(task)
         self._wake.set()
 
+    def _prune_channel_events(self, now: float) -> None:
+        """定期清理过期频道记录，避免长期运行后字典无界增长。"""
+
+        interval = max(1.0, self.settings.channel_window)
+        if now - self._last_channel_prune < interval:
+            return
+        self._last_channel_prune = now
+        for channel_id, events in list(self._channel_events.items()):
+            while events and events[0] <= now - self.settings.channel_window:
+                events.popleft()
+            if not events:
+                self._channel_events.pop(channel_id, None)
+
     def _rate_limit_wait(self, channel_id: int) -> float:
         now = self.clock()
+        self._prune_channel_events(now)
         events = self._channel_events.setdefault(channel_id, deque())
         while events and events[0] <= now - self.settings.channel_window:
             events.popleft()
@@ -462,6 +543,7 @@ class HistoryService:
             return
         self._tasks.pop(task.task_id, None)
         self._remove_ready(task.task_id)
+        self._remove_delayed(task.task_id)
         self._held_messages = max(0, self._held_messages - len(task.collected))
         self._release_quota(task)
         future = task.future
@@ -471,15 +553,20 @@ class HistoryService:
                 future.set_result(result)
             return
         if (
-            state is TaskState.FAILED
+            state in {TaskState.FAILED, TaskState.TIMEOUT}
             and error is not None
-            and error.code == "retry_exhausted"
+            and error.code in {"retry_exhausted", "history_timeout"}
             and task.collected
-            and task.request.before_message_id is not None
         ):
             self._store_checkpoint(task)
         if future is not None and not future.done():
-            future.set_exception(error or HistoryError("failed", "历史任务失败"))
+            if state is TaskState.CANCELLED:
+                # 调用方已取消或服务正在关闭，不再投递无人取回的异常。
+                future.cancel()
+            else:
+                future.set_exception(
+                    error or HistoryError("failed", "历史任务失败")
+                )
 
     async def _cancel_task(self, task: HistoryTask, state: TaskState) -> None:
         message = "历史抓取超时" if state is TaskState.TIMEOUT else "历史任务被取消"
@@ -493,6 +580,16 @@ class HistoryService:
             task for task in self._ready if task.task_id != task_id
         )
 
+    def _remove_delayed(self, task_id: str) -> None:
+        """终止任务时同步移除延迟堆条目，避免 tombstone 长期积累。"""
+
+        if not any(entry[2] == task_id for entry in self._delayed):
+            return
+        self._delayed = [
+            entry for entry in self._delayed if entry[2] != task_id
+        ]
+        heapq.heapify(self._delayed)
+
     def _store_checkpoint(self, task: HistoryTask) -> None:
         now = self.clock()
         checkpoint = Checkpoint(
@@ -502,6 +599,16 @@ class HistoryService:
             created_at=now,
             expires_at=now + self.settings.checkpoint_ttl,
         )
+        if (
+            self.checkpoints.held_messages + len(task.collected)
+            > self.settings.global_held_messages
+        ):
+            log.warning(
+                "Checkpoint 保存超出统一消息预算 task=%s",
+                task.task_id,
+                extra={"event": "checkpoint_budget_exceeded"},
+            )
+            return
         try:
             self.checkpoints.put(checkpoint)
         except Exception:

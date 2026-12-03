@@ -137,3 +137,13 @@ def test_classify_key() -> None:
     assert classify_key("database.host") == "L3"
     assert classify_key("mcp.enabled") == "L2"
     assert classify_key("llm.model") == "L2"
+    assert classify_key("lottery.enabled") == "L3"
+    # Agent 代际必须整体固定，不能在运行中的 Agent 内改变预算。
+    assert classify_key("agent.max_tool_rounds") == "L2"
+    # 构造时固定的结构参数需要重启，避免只发布快照但实际未生效。
+    assert classify_key("scheduler.history_workers") == "L3"
+    assert classify_key("scheduler.checkpoint_max_items") == "L3"
+    assert classify_key("tools.global_concurrency") == "L3"
+    # 运行中动态读取的普通参数仍为 L1。
+    assert classify_key("scheduler.page_attempts") == "L1"
+    assert classify_key("tools.timeout") == "L1"

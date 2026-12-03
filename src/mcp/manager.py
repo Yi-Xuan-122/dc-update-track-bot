@@ -110,6 +110,8 @@ class MCPManager:
                     specs = await self._discover(runtime, session)
                     runtime.tools = specs
                     await self._set_state(runtime, MCPServerState.READY)
+                    # 成功恢复后重置退避计数，下一次故障从初始退避重新开始。
+                    attempt = 0
                     runtime.backoff = 0.0
                     await self._notify(runtime)
                     while not self._stop.is_set():
@@ -160,7 +162,8 @@ class MCPManager:
             attempt += 1
             delay = min(
                 self.settings.backoff_max,
-                self.settings.backoff_initial * (2 ** min(attempt, 10)),
+                self.settings.backoff_initial
+                * (2 ** min(max(0, attempt - 1), 10)),
             )
             delay *= random.uniform(0.8, 1.2)
             runtime.backoff = delay

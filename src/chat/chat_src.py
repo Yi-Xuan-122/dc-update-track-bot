@@ -34,6 +34,15 @@ class LLM_Chat(commands.Cog):
         self.custom_prompt_2 = read_text(cfg.chat.custom_prompt_2_file)
         self.log = logging.getLogger("LLM_Chat")
 
+    def update_config(self, config: AppConfig) -> None:
+        """L1 快照更新：保留服务代际，只刷新提示词与业务参数。"""
+
+        self.config = config
+        self.agent.settings = config.agent
+        self.system_prompt = read_text(config.chat.prompt_file)
+        self.custom_prompt_1 = read_text(config.chat.custom_prompt_1_file)
+        self.custom_prompt_2 = read_text(config.chat.custom_prompt_2_file)
+
     async def close(self):
         await self.agent.wait_idle(30.0)
         await self.llm.close()

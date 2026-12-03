@@ -75,6 +75,19 @@ class MCPSession:
         try:
             async with asyncio.timeout(self.connect_timeout):
                 if self.config.transport == "streamable_http":
+                    async def _check_declared_size(response: Any) -> None:
+                        value = response.headers.get("content-length")
+                        if not value:
+                            return
+                        try:
+                            declared = int(value)
+                        except ValueError:
+                            return
+                        if declared > self.response_max_bytes:
+                            raise httpx2.ReadError(
+                                "MCP response content-length exceeds limit"
+                            )
+
                     http_client = httpx2.AsyncClient(
                         headers=dict(self.config.headers),
                         timeout=httpx2.Timeout(
@@ -85,12 +98,15 @@ class MCPSession:
                         ),
                         trust_env=False,
                         follow_redirects=False,
+                        event_hooks={"response": [_check_declared_size]},
                     )
                     await stack.enter_async_context(http_client)
                     streams = await stack.enter_async_context(
                         streamable_http_client(
                             self.config.url,
                             http_client=http_client,
+                            # SSE 事件在 SDK 接收阶段即受限；JSON 响应在解析后另行检查。
+                            max_sse_event_size=self.response_max_bytes,
                         )
                     )
                     read_stream, write_stream = streams
@@ -239,6 +255,12 @@ def _content_text(
 
 
 def _check_response_size(value: Any, limit: int) -> None:
+    """检查 SDK 已解析对象的大小。
+
+    SSE 的接收阶段上限由 ``max_sse_event_size`` 约束，HTTP 响应若声明
+    Content-Length 会先检查；未声明长度或 JSON 响应只能在解析完成后检查。
+    """
+
     try:
         data = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
         encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")

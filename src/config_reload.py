@@ -13,14 +13,36 @@ from src.config import AppConfig, ConfigError, load_config, set_config
 
 ReloadLevel = Literal["L1", "L2", "L3"]
 
-_L3_EXACT = frozenset({"bot.token", "bot.target_guild_ids"})
+_L3_EXACT = frozenset(
+    {
+        "bot.token",
+        "bot.target_guild_ids",
+        "lottery.enabled",
+        # 以下参数在服务构造时固定（Worker 数量、Semaphore、缓存容量、
+        # deque(maxlen)、Schema 限制等），仅发布快照不会真正生效。
+        "scheduler.history_workers",
+        "scheduler.eta_samples",
+        "scheduler.checkpoint_ttl",
+        "scheduler.checkpoint_max_items",
+        "scheduler.checkpoint_max_messages",
+        "tools.global_concurrency",
+        "tools.pending_tasks",
+        "tools.schema_max_bytes",
+        "tools.schema_max_depth",
+    }
+)
 _L2_EXACT = frozenset({"chat.enabled", "summary.enabled"})
 
 
 def classify_key(key: str) -> ReloadLevel:
     if key in _L3_EXACT or key.startswith("database."):
         return "L3"
-    if key in _L2_EXACT or key.startswith("llm.") or key.startswith("mcp."):
+    if (
+        key in _L2_EXACT
+        or key.startswith("llm.")
+        or key.startswith("mcp.")
+        or key.startswith("agent.")
+    ):
         return "L2"
     return "L1"
 

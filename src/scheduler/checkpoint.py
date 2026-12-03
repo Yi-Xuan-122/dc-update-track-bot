@@ -79,6 +79,12 @@ class CheckpointCache:
         self.evicted = 0
         self.expired = 0
 
+    @property
+    def held_messages(self) -> int:
+        """当前缓存占用的消息数量，供统一资源预算读取。"""
+
+        return self._held_messages
+
     def put(self, checkpoint: Checkpoint) -> None:
         now = self.clock()
         self._drop_expired(now)

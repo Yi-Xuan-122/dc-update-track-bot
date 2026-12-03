@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 from typing import Any, AsyncIterator, Mapping
 
@@ -66,13 +67,14 @@ class AnthropicProvider(BaseProvider):
 
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMDelta]:
         body = self._build_body(request, stream=True)
+        blocks: dict[int, dict[str, Any]] = {}
         async for event in self.transport.post_sse(
             self._endpoint("/v1/messages"),
             self._headers(request, stream=True),
             body,
         ):
             data = _decode_event(event)
-            for delta in self._parse_stream_event(event.event, data):
+            for delta in self._parse_stream_event(event.event, data, blocks):
                 yield delta
 
     def _build_body(self, request: LLMRequest, *, stream: bool) -> dict[str, Any]:
@@ -146,7 +148,16 @@ class AnthropicProvider(BaseProvider):
                     )
             elif message.role is Role.ASSISTANT:
                 role = "assistant"
-                blocks = self._assistant_blocks(message)
+                native_content = (
+                    message.native.get("content")
+                    if isinstance(message.native, Mapping)
+                    else None
+                )
+                if isinstance(native_content, list):
+                    # 原生 Turn 直接回传，保留 block 顺序、thinking 签名及扩展块。
+                    blocks = copy.deepcopy(native_content)
+                else:
+                    blocks = self._assistant_blocks(message)
             else:
                 role = "user"
                 blocks = self._user_blocks(message)
@@ -207,12 +218,14 @@ class AnthropicProvider(BaseProvider):
         if not isinstance(content, list):
             raise LLMProtocolError("Anthropic 响应缺少 content")
         text_parts: list[str] = []
-        thinking: list[ThinkingPart] = []
         calls: list[ToolCall] = []
+        assistant_parts: list[Any] = []
         for block in content:
             block_type = block.get("type")
             if block_type == "text":
-                text_parts.append(str(block.get("text", "")))
+                value = str(block.get("text", ""))
+                text_parts.append(value)
+                assistant_parts.append(TextPart(value))
             elif block_type == "tool_use":
                 name = block.get("name")
                 if not name:
@@ -220,28 +233,25 @@ class AnthropicProvider(BaseProvider):
                 arguments = block.get("input") or {}
                 if not isinstance(arguments, dict):
                     raise LLMProtocolError("Anthropic 工具参数必须是对象")
-                calls.append(
-                    ToolCall(
-                        id=str(block.get("id") or f"tool-{len(calls)}"),
-                        name=str(name),
-                        arguments=arguments,
-                        native=block,
-                    )
+                call = ToolCall(
+                    id=str(block.get("id") or f"tool-{len(calls)}"),
+                    name=str(name),
+                    arguments=arguments,
+                    native=block,
                 )
+                calls.append(call)
+                assistant_parts.append(ToolCallPart(call))
             elif block_type == "thinking":
-                thinking.append(
+                assistant_parts.append(
                     ThinkingPart(
                         text=str(block.get("thinking", "")),
                         signature=block.get("signature"),
                     )
                 )
+            # redacted_thinking、server_tool_use 等块不进入本地工具执行，
+            # 但保留在 assistant.native 中供下一轮原样回传。
         text = "".join(text_parts)
         finish = _anthropic_finish(data.get("stop_reason"), bool(calls))
-        assistant_parts: list[Any] = []
-        if text:
-            assistant_parts.append(TextPart(text))
-        assistant_parts.extend(thinking)
-        assistant_parts.extend(ToolCallPart(call) for call in calls)
         return LLMResponse(
             text=text,
             tool_calls=tuple(calls),
@@ -256,7 +266,10 @@ class AnthropicProvider(BaseProvider):
         )
 
     def _parse_stream_event(
-        self, event_name: str, data: Mapping[str, Any]
+        self,
+        event_name: str,
+        data: Mapping[str, Any],
+        blocks: dict[int, dict[str, Any]],
     ) -> list[LLMDelta]:
         if event_name == "error":
             message = (data.get("error") or {}).get("message", "Anthropic 流式错误")
@@ -266,7 +279,8 @@ class AnthropicProvider(BaseProvider):
             return [LLMDelta(usage=usage)] if usage.native else []
         if event_name == "content_block_start":
             index = int(data.get("index", 0))
-            block = data.get("content_block") or {}
+            block = copy.deepcopy(data.get("content_block") or {})
+            blocks[index] = block
             if block.get("type") == "tool_use":
                 return [
                     LLMDelta(
@@ -274,6 +288,7 @@ class AnthropicProvider(BaseProvider):
                             index=index,
                             id=block.get("id"),
                             name=block.get("name"),
+                            native=copy.deepcopy(block),
                         )
                     )
                 ]
@@ -282,19 +297,83 @@ class AnthropicProvider(BaseProvider):
             return []
         if event_name == "content_block_delta":
             index = int(data.get("index", 0))
+            block = blocks.setdefault(index, {})
             delta = data.get("delta") or {}
             if delta.get("type") == "text_delta":
-                return [LLMDelta(text=str(delta.get("text") or ""))]
+                value = str(delta.get("text") or "")
+                block["text"] = str(block.get("text") or "") + value
+                return [LLMDelta(text=value)]
             if delta.get("type") == "input_json_delta":
+                value = str(delta.get("partial_json") or "")
+                block["input_json"] = str(block.get("input_json") or "") + value
                 return [
                     LLMDelta(
                         tool_call=ToolCallDelta(
                             index=index,
-                            arguments_delta=str(delta.get("partial_json") or ""),
+                            arguments_delta=value,
                         )
                     )
                 ]
+            if delta.get("type") == "thinking_delta":
+                value = str(delta.get("thinking") or "")
+                block["thinking"] = str(block.get("thinking") or "") + value
+                return []
+            if delta.get("type") == "signature_delta":
+                block["signature"] = str(delta.get("signature") or "")
+                return []
             return []
+        if event_name == "content_block_stop":
+            index = int(data.get("index", 0))
+            block = blocks.pop(index, None)
+            if block is None:
+                return []
+            raw = block.get("input_json")
+            if raw:
+                try:
+                    parsed = json.loads(str(raw))
+                except json.JSONDecodeError as exc:
+                    raise LLMProtocolError(
+                        "Anthropic 流式工具参数不是合法 JSON"
+                    ) from exc
+                if not isinstance(parsed, dict):
+                    raise LLMProtocolError("Anthropic 流式工具参数必须是对象")
+                block["input"] = parsed
+                block.pop("input_json", None)
+            deltas: list[LLMDelta] = []
+            if block.get("type") == "tool_use":
+                # content_block_stop 时的 input 是本次调用参数的权威值；
+                # 既覆盖 input_json_delta 累积结果，也兼容直接给出完整 input 的代理。
+                arguments = block.get("input")
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                deltas.append(
+                    LLMDelta(
+                        tool_call=ToolCallDelta(
+                            index=index,
+                            arguments_delta=json.dumps(
+                                arguments, ensure_ascii=False
+                            ),
+                            replace_arguments=True,
+                            native=copy.deepcopy(block),
+                        )
+                    )
+                )
+            elif block.get("type") == "thinking":
+                deltas.append(
+                    LLMDelta(
+                        thinking=ThinkingPart(
+                            text=str(block.get("thinking") or ""),
+                            signature=block.get("signature"),
+                        )
+                    )
+                )
+            deltas.append(
+                LLMDelta(
+                    native_block=copy.deepcopy(block),
+                    native_index=index,
+                )
+            )
+            return deltas
         if event_name == "message_delta":
             delta = data.get("delta") or {}
             usage = _anthropic_usage(data.get("usage"))

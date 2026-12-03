@@ -34,6 +34,7 @@ from src.core.lifecycle import (
 from src.database import Database
 from src.scheduler.models import FetchError, HistoryRequest
 from src.scheduler.service import HistoryError, HistoryService
+from src.tools.models import Authority, ToolContext, ToolPolicy
 from src.tools.runtime import ToolRuntime
 from src.lottery.db import setup_lottery_tables
 from src.lottery.command import setup_lottery_commands
@@ -64,7 +65,11 @@ class MyBot(commands.Bot):
             self._fetch_history_page,
             authorizer=self._authorize_history,
         )
-        self.tools = ToolRuntime(config.tools, config.mcp)
+        self.tools = ToolRuntime(
+            config.tools,
+            config.mcp,
+            authorization_checker=self._check_tool_authorization,
+        )
         self.db_pool = None
         self.thread_creation_queue: asyncio.Queue[discord.Thread] = asyncio.Queue(
             maxsize=config.track.new_thread_queue_size
@@ -120,6 +125,8 @@ class MyBot(commands.Bot):
         self.LOTTERY_SETUP = 1 if config.lottery.enabled else 0
         self.SUMMARY_SETUP = 1 if config.summary.enabled else 0
         self.LLM_CHAT_SETUP = 1 if config.chat.enabled else 0
+        # History 的 Worker/缓存结构参数属于 L3；其余动态限制在此同步。
+        self.history.settings = config.scheduler
         self.tools.configure(config)
 
     def _on_mcp_state(self, server_id: str, state: str) -> None:
@@ -212,10 +219,15 @@ class MyBot(commands.Bot):
                     candidate.mcp,
                     discord_tool=old_tools.discord_tool,
                     owns_discord_tool=False,
+                    authorization_checker=self._check_tool_authorization,
                 )
                 await new_tools.start(self, candidate)
                 if new_tools.mcp is not None:
-                    await new_tools.mcp.wait_ready(candidate.mcp.connect_timeout)
+                    ready = await new_tools.mcp.wait_ready(
+                        candidate.mcp.connect_timeout
+                    )
+                    if not ready:
+                        raise ConfigError("MCP 新代际未在期限内就绪")
             target_tools = new_tools or old_tools
             if candidate.chat.enabled:
                 from src.chat.chat_src import LLM_Chat
@@ -331,7 +343,13 @@ class MyBot(commands.Bot):
             publish(prepared)
             self.config = prepared.candidate
             self.apply_settings(self.config)
-            await self.sync_llm_related_cogs(force_reload=True)
+            # 纯 L1 只刷新快照与现有 Cog 的配置，不重建 LLM/Chat/Summary 代际。
+            for cog_name in ("LLM_Chat", "summarizerCog"):
+                cog = self.get_cog(cog_name)
+                update = getattr(cog, "update_config", None)
+                if update is not None:
+                    update(self.config)
+            await self.sync_llm_related_cogs()
         level = logging.getLevelName(self.config.logging.level.upper())
         logging.getLogger().setLevel(level if isinstance(level, int) else logging.INFO)
         return {
@@ -452,8 +470,6 @@ class MyBot(commands.Bot):
                 )
             self.lottery_scheduler = None
 
-        await self.history.stop()
-
         for cog_name in list(self.cogs):
             try:
                 await self._remove_cog_if_loaded(cog_name)
@@ -462,6 +478,10 @@ class MyBot(commands.Bot):
                     "Cog 卸载失败",
                     extra={"event": "cog_unload_failed", "cog": cog_name},
                 )
+
+        # 消费者先关闭：Cog 卸载完成后再停止 History，避免已卸载入口
+        # 继续向共享 History 服务提交新任务。
+        await self.history.stop()
 
         if self._retiring:
             try:
@@ -523,6 +543,51 @@ class MyBot(commands.Bot):
                 str(exc), retryable=retryable, status=exc.status
             ) from exc
 
+    async def _check_tool_authorization(
+        self, context: ToolContext, policy: ToolPolicy
+    ) -> bool:
+        """在工具实际执行点复核当前 Discord 身份与权限。"""
+
+        is_admin = context.user_id in self.config.bot.admin_ids
+        if policy.requires_admin and not is_admin:
+            return False
+        if policy.authority is not Authority.CALLER_AUTHORITY:
+            return True
+        if is_admin:
+            return True
+        if context.guild_id is None or not policy.required_permissions:
+            return False
+        guild = self.get_guild(context.guild_id)
+        if guild is None:
+            return False
+        member = guild.get_member(context.user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(context.user_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return False
+        channel = self.get_channel(context.channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(context.channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return False
+        if not isinstance(channel, (discord.abc.GuildChannel, discord.Thread)):
+            return False
+        if getattr(channel, "guild", None) is None or channel.guild.id != guild.id:
+            return False
+        permissions = channel.permissions_for(member)  # type: ignore[arg-type]
+        if not permissions.view_channel:
+            return False
+        if isinstance(channel, discord.Thread):
+            parent = channel.parent
+            if parent is None or not parent.permissions_for(member).view_channel:  # type: ignore[arg-type]
+                return False
+        return all(
+            bool(getattr(permissions, permission, False))
+            for permission in policy.required_permissions
+        )
+
     async def _authorize_history(self, request: HistoryRequest) -> None:
         channel = self.get_channel(request.channel_id)
         if channel is None:
@@ -536,21 +601,49 @@ class MyBot(commands.Bot):
             if request.requester_id not in self.config.bot.admin_ids:
                 raise HistoryError("access_denied", "只有管理员可以使用私信历史")
             return
-        if not isinstance(channel, discord.abc.GuildChannel):
-            raise HistoryError("access_denied", "目标频道不是服务器频道")
+        if not isinstance(channel, (discord.abc.GuildChannel, discord.Thread)):
+            raise HistoryError("access_denied", "目标频道不是服务器频道或帖子")
         guild = getattr(channel, "guild", None)
         if guild is None or guild.id != request.guild_id:
             raise HistoryError("access_denied", "频道不属于请求的服务器")
         me = guild.me
         if me is None:
             raise HistoryError("access_denied", "无法确认 Bot 的服务器成员身份")
-        permissions = channel.permissions_for(me)
-        if not permissions.view_channel or not permissions.read_message_history:
+        if not self._can_read_history_channel(channel, me):
             raise HistoryError("access_denied", "Bot 缺少读取目标频道的权限")
+
+        # 调用者必须当前仍是目标 Guild 成员，并拥有目标频道读取权限。
+        member = guild.get_member(request.requester_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(request.requester_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                raise HistoryError("access_denied", "请求者不在目标服务器")
+        if not self._can_read_history_channel(channel, member):
+            raise HistoryError("access_denied", "请求者缺少读取目标频道的权限")
+
         allowed = self.config.llm.allow_channels
         parent_id = getattr(channel, "parent_id", None)
         if request.channel_id not in allowed and parent_id not in allowed:
             raise HistoryError("access_denied", "目标频道不在授权列表中")
+
+    @staticmethod
+    def _can_read_history_channel(
+        channel: discord.abc.GuildChannel | discord.Thread,
+        member: discord.abc.User | discord.Member,
+    ) -> bool:
+        """Thread 继承父频道视图权限，同时保留 Thread 自身历史读取判断。"""
+        permissions = channel.permissions_for(member)  # type: ignore[arg-type]
+        if not permissions.view_channel or not permissions.read_message_history:
+            return False
+        if isinstance(channel, discord.Thread):
+            parent = channel.parent
+            if parent is None:
+                return False
+            parent_permissions = parent.permissions_for(member)  # type: ignore[arg-type]
+            if not parent_permissions.view_channel:
+                return False
+        return True
 
     async def on_ready(self) -> None:
         if self._ready_logged:

@@ -102,6 +102,9 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     native: Mapping[str, Any] | None = None
+    # 供应商原生调用 ID 仅在协议确实提供时保存；没有时保持 None，
+    # 不能用内部关联 ID 伪造协议字段。
+    provider_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,7 @@ class ToolResult:
     content: str
     is_error: bool = False
     images: tuple[ImagePart, ...] = ()
+    provider_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -245,6 +249,9 @@ class LLMDelta:
     tool_call: "ToolCallDelta | None" = None
     finish_reason: FinishReason | None = None
     usage: Usage | None = None
+    thinking: ThinkingPart | None = None
+    native_block: Mapping[str, Any] | None = None
+    native_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -254,6 +261,8 @@ class ToolCallDelta:
     name: str | None = None
     arguments_delta: str = ""
     replace_arguments: bool = False
+    native: Mapping[str, Any] | None = None
+    provider_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -338,12 +347,22 @@ class ToolCallAccumulator:
     def apply(self, delta: ToolCallDelta) -> None:
         entry = self._entries.setdefault(
             delta.index,
-            {"id": None, "name": None, "arguments": ""},
+            {
+                "id": None,
+                "name": None,
+                "arguments": "",
+                "native": None,
+                "provider_id": None,
+            },
         )
         if delta.id:
             entry["id"] = delta.id
         if delta.name:
             entry["name"] = delta.name
+        if delta.provider_id:
+            entry["provider_id"] = delta.provider_id
+        if delta.native is not None:
+            entry["native"] = delta.native
         if delta.replace_arguments:
             entry["arguments"] = delta.arguments_delta
         else:
@@ -368,6 +387,8 @@ class ToolCallAccumulator:
                     id=entry["id"] or f"call-{index}",
                     name=str(name),
                     arguments=arguments,
+                    native=entry["native"],
+                    provider_id=entry["provider_id"],
                 )
             )
         return tuple(calls)

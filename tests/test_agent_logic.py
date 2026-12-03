@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from src.agent.models import AgentRequest, AgentState
+from src.agent.models import AgentError, AgentRequest, AgentState
 from src.agent.service import AgentService
 from src.config import AgentSettings
 from src.llm.types import (
@@ -100,7 +100,7 @@ def text_response(text: str = "done") -> LLMResponse:
 
 
 @pytest.mark.asyncio
-async def test_native_tool_batch_uses_agent_concurrency() -> None:
+async def test_native_tool_batch_is_serial_by_default() -> None:
     class ConcurrentTools(FakeTools):
         def __init__(self) -> None:
             super().__init__()
@@ -149,7 +149,7 @@ async def test_native_tool_batch_uses_agent_concurrency() -> None:
     )
     assert result.state is AgentState.COMPLETED
     assert result.tool_calls == 2
-    assert tools.max_active == 2
+    assert tools.max_active == 1
 
 
 @pytest.mark.asyncio
@@ -174,6 +174,117 @@ async def test_native_tool_loop_completes() -> None:
     assert tools.executed == ["echo"]
     assert result.usage.input_tokens == 1
     assert result.usage.output_tokens == 2
+
+
+@pytest.mark.asyncio
+async def test_native_safe_readonly_tools_may_run_concurrently() -> None:
+    class SafeTools(FakeTools):
+        def __init__(self) -> None:
+            super().__init__()
+            self.settings = SimpleNamespace(agent_concurrency=2)
+            self.active = 0
+            self.max_active = 0
+
+        def can_parallel(self, name: str) -> bool:
+            return True
+
+        async def execute(self, call, context, snapshot) -> ToolResultRecord:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            await asyncio.sleep(0.01)
+            self.active -= 1
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=ToolStatus.SUCCESS,
+                content="ok",
+            )
+
+    calls = (
+        ToolCall(id="c1", name="echo", arguments={}),
+        ToolCall(id="c2", name="echo", arguments={}),
+    )
+    response = LLMResponse(
+        text="",
+        tool_calls=calls,
+        finish_reason=FinishReason.TOOL_CALLS,
+        usage=Usage(),
+        assistant=Message(
+            role=Role.ASSISTANT,
+            parts=(ToolCallPart(calls[0]), ToolCallPart(calls[1])),
+        ),
+    )
+    tools = SafeTools()
+    service = AgentService(
+        FakeLLM([response, text_response()]),  # type: ignore[arg-type]
+        tools,  # type: ignore[arg-type]
+        AgentSettings(max_tool_rounds=4),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+    assert tools.max_active == 2
+
+
+@pytest.mark.asyncio
+async def test_request_attempts_and_extra_retries_are_independent() -> None:
+    class FailingLLM(FakeLLM):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.attempt_values: list[int | None] = []
+
+        async def complete(self, request: Any, *, attempts: int | None = None) -> LLMResponse:
+            self.attempt_values.append(attempts)
+            from src.llm.types import LLMError
+
+            raise LLMError("temporary", retryable=True)
+
+    llm = FailingLLM()
+    service = AgentService(
+        llm,  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(attempts=3, extra_retries=2, request_timeout=30.0),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="disabled",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.FAILED
+    assert llm.attempt_values == [3, 3, 3]
+
+
+@pytest.mark.asyncio
+async def test_total_deadline_covers_acquisition_wait() -> None:
+    service = AgentService(
+        FakeLLM([]),  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(
+            max_global_agents=1,
+            total_timeout=0.01,
+            request_timeout=0.01,
+        ),
+    )
+    await service._global.acquire()
+    try:
+        with pytest.raises(AgentError) as exc_info:
+            await service.run(
+                AgentRequest(
+                    messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+                    tool_mode="disabled",
+                ),
+                context(),
+            )
+        assert exc_info.value.code == "agent_timeout"
+    finally:
+        service._global.release()
 
 
 @pytest.mark.asyncio
@@ -247,3 +358,130 @@ async def test_disabled_mode_rejects_tool_calls() -> None:
     )
     assert result.state is AgentState.FAILED
     assert result.error_code == "unexpected_native_tool_call"
+
+
+async def test_continuation_required_preserves_native_turn() -> None:
+    """Anthropic pause_turn 必须回传完整 native content 后再继续。"""
+
+    class RecordingLLM(FakeLLM):
+        def __init__(self, responses: list[LLMResponse]) -> None:
+            super().__init__(responses)
+            self.requests: list[Any] = []
+
+        async def complete(
+            self, request: Any, *, attempts: int | None = None
+        ) -> LLMResponse:
+            self.requests.append(request)
+            return await super().complete(request, attempts=attempts)
+
+    native = {"content": [{"type": "server_tool_use", "id": "srv-1"}]}
+    continuation = LLMResponse(
+        text="",
+        tool_calls=(),
+        finish_reason=FinishReason.CONTINUATION_REQUIRED,
+        usage=Usage(),
+        assistant=Message(role=Role.ASSISTANT, parts=(), native=native),
+    )
+    llm = RecordingLLM([continuation, text_response("done")])
+    service = AgentService(
+        llm,  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(max_tool_rounds=4),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+    assert result.rounds == 2
+    assert llm.requests[1].messages[1].native == native
+
+
+async def test_completed_tool_results_survive_deadline() -> None:
+    """总时限在批次中途到达时，已完成的工具结果不得丢失。"""
+
+    class SlowSecondTools(FakeTools):
+        def is_read_only(self, name: str) -> bool:
+            return True
+
+        async def execute(self, call, context, snapshot) -> ToolResultRecord:
+            self.executed.append(call.name)
+            if call.id == "c2":
+                await asyncio.sleep(0.5)
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=ToolStatus.SUCCESS,
+                content="ok",
+            )
+
+    calls = (
+        ToolCall(id="c1", name="echo", arguments={}),
+        ToolCall(id="c2", name="echo", arguments={}),
+    )
+    response = LLMResponse(
+        text="",
+        tool_calls=calls,
+        finish_reason=FinishReason.TOOL_CALLS,
+        usage=Usage(),
+        assistant=Message(
+            role=Role.ASSISTANT,
+            parts=(ToolCallPart(calls[0]), ToolCallPart(calls[1])),
+        ),
+    )
+    tools = SlowSecondTools()
+    service = AgentService(
+        FakeLLM([response]),  # type: ignore[arg-type]
+        tools,  # type: ignore[arg-type]
+        AgentSettings(
+            max_tool_rounds=4,
+            total_timeout=0.1,
+            request_timeout=1.0,
+        ),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.TIMEOUT
+    assert len(result.tool_results) == 2
+    assert result.tool_results[0].status is ToolStatus.SUCCESS
+    assert result.tool_results[1].status is ToolStatus.TIMEOUT
+
+
+async def test_acquisition_wait_uses_total_deadline() -> None:
+    """排队等待不能被单次模型请求超时提前截断。"""
+
+    service = AgentService(
+        FakeLLM([text_response()]),  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(
+            max_global_agents=1,
+            total_timeout=2.0,
+            request_timeout=0.01,
+        ),
+    )
+    await service._global.acquire()
+    try:
+        task = asyncio.create_task(
+            service.run(
+                AgentRequest(
+                    messages=(
+                        Message(role=Role.USER, parts=(TextPart("go"),)),
+                    ),
+                    tool_mode="disabled",
+                ),
+                context(),
+            )
+        )
+        await asyncio.sleep(0.05)
+    finally:
+        service._global.release()
+    result = await task
+    assert result.state is AgentState.COMPLETED

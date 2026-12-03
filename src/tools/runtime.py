@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
 import uuid
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping
 
 from src.chat.tool_src.custom_tool.DiscordTool import DiscordTool
 from src.chat.tool_src.custom_tool.WebPageContextTool import WebPageContextTool
@@ -32,6 +33,11 @@ from src.tools.registry import ToolRegistrationError, ToolRegistry
 log = logging.getLogger(__name__)
 
 
+AuthorizationChecker = Callable[
+    [ToolContext, ToolPolicy], Awaitable[bool] | bool
+]
+
+
 class ToolRuntime:
     def __init__(
         self,
@@ -39,6 +45,7 @@ class ToolRuntime:
         mcp_settings: MCPSettings,
         discord_tool: DiscordTool | None = None,
         owns_discord_tool: bool = True,
+        authorization_checker: AuthorizationChecker | None = None,
     ) -> None:
         self.settings = tool_settings
         self.mcp_settings = mcp_settings
@@ -50,9 +57,9 @@ class ToolRuntime:
         self._owns_discord_tool = owns_discord_tool
         self.mcp: MCPManager | None = None
         self.on_mcp_state: Callable[[str, str], None] | None = None
+        self.authorization_checker = authorization_checker
         self._semaphore = asyncio.Semaphore(tool_settings.global_concurrency)
         self._pending = 0
-        self._pending_lock = asyncio.Lock()
         self._started = False
 
     def set_bot(self, bot: Any) -> None:
@@ -66,6 +73,8 @@ class ToolRuntime:
 
     def configure(self, config: AppConfig | None = None) -> None:
         cfg = config or get_config()
+        self.settings = cfg.tools
+        self.mcp_settings = cfg.mcp
         self.registry.remove_source("local:")
         if not cfg.chat.enable_custom_tools:
             return
@@ -121,6 +130,35 @@ class ToolRuntime:
 
     def snapshot(self, context: ToolContext) -> ToolSnapshot:
         return self.registry.snapshot(context)
+
+    def snapshot_for(
+        self, definitions: tuple[ToolDefinition, ...]
+    ) -> ToolSnapshot:
+        """快照必须与 Agent 实际看到的工具集合完全一致。"""
+
+        return ToolSnapshot(
+            versions=tuple(
+                sorted((item.name, item.version) for item in definitions)
+            ),
+            names=frozenset(item.name for item in definitions),
+        )
+
+    def can_parallel(self, name: str) -> bool:
+        registration = self.registry.resolve(name)
+        return bool(
+            registration is not None
+            and registration.policy.effect is Effect.READ_ONLY
+            and registration.policy.concurrent_safe
+        )
+
+    def is_read_only(self, name: str) -> bool:
+        """供 Agent 在超时/异常时决定是否可标记 OUTCOME_UNKNOWN。"""
+
+        registration = self.registry.resolve(name)
+        return bool(
+            registration is not None
+            and registration.policy.effect is Effect.READ_ONLY
+        )
 
     def mcp_snapshot(self) -> dict[str, dict[str, Any]]:
         return self.mcp.snapshot() if self.mcp is not None else {}
@@ -182,13 +220,40 @@ class ToolRuntime:
                 content=validation,
             )
         execution_id = uuid.uuid4().hex
-        if not await self._enter_pending():
+        if not self._enter_pending():
             return _failure(
                 call, ToolStatus.LIMIT_EXCEEDED, "tool_pending_limit", started
             )
         try:
             try:
                 async with self._semaphore:
+                    # 等待配额期间注册表或权限可能变化；进入实际执行前再次复核。
+                    current = self.registry.resolve(call.name)
+                    if current is None:
+                        return _failure(
+                            call,
+                            ToolStatus.UNAVAILABLE,
+                            "tool_unregistered",
+                            started,
+                        )
+                    if snapshot is not None and not snapshot.allows(
+                        call.name, current.definition.version
+                    ):
+                        return _failure(
+                            call,
+                            ToolStatus.UNAVAILABLE,
+                            "tool_version_changed",
+                            started,
+                        )
+                    if not _authorized(current.policy, context):
+                        return _failure(
+                            call, ToolStatus.ACCESS_DENIED, "access_denied", started
+                        )
+                    if not await self._recheck_authorization(context, current.policy):
+                        return _failure(
+                            call, ToolStatus.ACCESS_DENIED, "access_denied", started
+                        )
+                    registration = current
                     async with asyncio.timeout(self.settings.timeout):
                         output = await registration.handler(
                             call.arguments, context
@@ -203,9 +268,8 @@ class ToolRuntime:
                     call, status, "tool_timeout", started, execution_id
                 )
             except asyncio.CancelledError:
-                return _failure(
-                    call, ToolStatus.CANCELLED, "cancelled", started, execution_id
-                )
+                # 取消必须向上传播；已发出副作用的调用不能伪装成普通失败。
+                raise
             except Exception as exc:
                 log.warning(
                     "工具执行失败 tool=%s error=%s",
@@ -213,9 +277,14 @@ class ToolRuntime:
                     type(exc).__name__,
                     extra={"event": "tool_failed", "tool": call.name},
                 )
+                status = (
+                    ToolStatus.OUTCOME_UNKNOWN
+                    if registration.policy.effect is not Effect.READ_ONLY
+                    else ToolStatus.EXECUTION_ERROR
+                )
                 return _failure(
                     call,
-                    ToolStatus.EXECUTION_ERROR,
+                    status,
                     "tool_exception",
                     started,
                     execution_id,
@@ -234,20 +303,42 @@ class ToolRuntime:
                 truncated=truncated,
                 execution_id=execution_id,
                 images=output.images,
+                provider_id=call.provider_id,
             )
         finally:
-            await self._leave_pending()
+            self._leave_pending()
 
-    async def _enter_pending(self) -> bool:
-        async with self._pending_lock:
-            if self._pending >= self.settings.pending_tasks:
-                return False
-            self._pending += 1
+    async def _recheck_authorization(
+        self, context: ToolContext, policy: ToolPolicy
+    ) -> bool:
+        checker = self.authorization_checker
+        if checker is None:
             return True
+        try:
+            result = checker(context, policy)
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning(
+                "工具执行时授权复核失败 tool_authority=%s",
+                policy.authority.value,
+                extra={"event": "tool_authorization_recheck_failed"},
+            )
+            return False
 
-    async def _leave_pending(self) -> None:
-        async with self._pending_lock:
-            self._pending = max(0, self._pending - 1)
+    def _enter_pending(self) -> bool:
+        # 事件循环单线程内增减计数即可；取消时 finally 同步释放，不会
+        # 因为再次 await 锁而泄漏配额。
+        if self._pending >= self.settings.pending_tasks:
+            return False
+        self._pending += 1
+        return True
+
+    def _leave_pending(self) -> None:
+        self._pending = max(0, self._pending - 1)
 
     def _on_mcp_state(self, server_id: str, state: Any) -> None:
         if self.on_mcp_state is None:
@@ -356,6 +447,7 @@ def _failure(
         error_code=code,
         duration_ms=int((time.monotonic() - started) * 1000),
         execution_id=execution_id,
+        provider_id=call.provider_id,
     )
 
 

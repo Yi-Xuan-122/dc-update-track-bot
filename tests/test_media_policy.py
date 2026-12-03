@@ -2,9 +2,20 @@ from __future__ import annotations
 
 import pytest
 
+from src.config import LLMSettings, MediaSettings
 from src.llm.media import MediaBlob, sniff_mime, validate_public_url
 from src.llm.pinned import is_public_ip
-from src.llm.types import LLMError
+from src.llm.service import LLMService
+from src.llm.types import (
+    ImagePart,
+    LLMError,
+    LLMRequest,
+    Message,
+    Role,
+    TextPart,
+    ToolResult,
+    ToolResultPart,
+)
 
 
 def test_public_ip_classification() -> None:
@@ -48,3 +59,61 @@ def test_media_blob_holds_raw_bytes() -> None:
     blob = MediaBlob(data=b"abc", mime_type="image/png", source_url="https://x")
     assert blob.data == b"abc"
     assert blob.mime_type == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_image_budget_counts_url_binary_and_tool_images() -> None:
+    class FakeMedia:
+        settings = MediaSettings(max_agent_bytes=10)
+
+        async def fetch(self, url: str) -> MediaBlob:
+            return MediaBlob(data=b"123456", mime_type="image/png", source_url=url)
+
+    class FakeTransport:
+        async def close(self) -> None:
+            return None
+
+    service = LLMService(
+        LLMSettings(format="openai", model="m"),
+        transport=FakeTransport(),  # type: ignore[arg-type]
+        media=FakeMedia(),  # type: ignore[arg-type]
+    )
+    request = LLMRequest(
+        messages=(
+            Message(
+                role=Role.USER,
+                parts=(TextPart("x"), ImagePart(url="https://example.com/a.png")),
+            ),
+            Message(
+                role=Role.TOOL,
+                parts=(
+                    ToolResultPart(
+                        ToolResult(
+                            call_id="c1",
+                            name="probe",
+                            content="ok",
+                            images=(
+                                ImagePart(data=b"789", mime_type="image/png"),
+                            ),
+                        )
+                    ),
+                ),
+            ),
+        )
+    )
+    resolved = await service._resolve_images(request)
+    assert resolved.messages[0].images()[0].data == b"123456"
+    tool_image = resolved.messages[1].parts[0]
+    assert isinstance(tool_image, ToolResultPart)
+    assert tool_image.result.images[0].data == b"789"
+
+    request_oversized = LLMRequest(
+        messages=(
+            Message(
+                role=Role.USER,
+                parts=(ImagePart(data=b"12345678901", mime_type="image/png"),),
+            ),
+        )
+    )
+    with pytest.raises(LLMError):
+        await service._resolve_images(request_oversized)

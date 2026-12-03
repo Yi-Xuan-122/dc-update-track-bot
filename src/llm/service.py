@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Mapping
 
 from src.config import LLMSettings
 from src.llm.media import MediaService
@@ -20,7 +20,9 @@ from src.llm.types import (
     LLMRequest,
     LLMResponse,
     Message,
+    ThinkingPart,
     ToolCallAccumulator,
+    ToolResultPart,
     Usage,
     assistant_message,
 )
@@ -77,7 +79,7 @@ class LLMService:
         request.validate()
         resolved = await self._resolve_images(request)
         if request.stream or self.settings.stream:
-            return await self._complete_stream(resolved)
+            return await self._complete_stream(resolved, attempts)
         max_attempts = max(1, attempts or _MAX_ATTEMPTS)
         attempt = 0
         while True:
@@ -129,20 +131,53 @@ class LLMService:
                     raise
                 await asyncio.sleep(_delay(exc, attempt))
 
-    async def _complete_stream(self, request: LLMRequest) -> LLMResponse:
+    async def _complete_stream(
+        self, request: LLMRequest, attempts: int | None = None
+    ) -> LLMResponse:
+        max_attempts = max(1, attempts or _MAX_ATTEMPTS)
+        attempt = 0
         text_parts: list[str] = []
         usage = Usage()
         finish = FinishReason.UNKNOWN
         accumulator = ToolCallAccumulator()
-        async for delta in self.provider.stream(request):
-            if delta.text:
-                text_parts.append(delta.text)
-            if delta.tool_call is not None:
-                accumulator.apply(delta.tool_call)
-            if delta.usage is not None:
-                usage = usage.merged(delta.usage)
-            if delta.finish_reason is not None:
-                finish = delta.finish_reason
+        thinking_parts: list[ThinkingPart] = []
+        native_blocks: list[tuple[int, Mapping[str, Any]]] = []
+        while True:
+            attempt += 1
+            emitted = False
+            try:
+                async for delta in self.provider.stream(request):
+                    emitted = True
+                    if delta.text:
+                        text_parts.append(delta.text)
+                    if delta.thinking is not None:
+                        thinking_parts.append(delta.thinking)
+                    if delta.native_block is not None:
+                        native_blocks.append(
+                            (delta.native_index or 0, delta.native_block)
+                        )
+                    if delta.tool_call is not None:
+                        accumulator.apply(delta.tool_call)
+                    if delta.usage is not None:
+                        usage = usage.merged(delta.usage)
+                    if delta.finish_reason is not None:
+                        finish = delta.finish_reason
+                break
+            except asyncio.CancelledError:
+                raise
+            except LLMError as exc:
+                if emitted:
+                    # 已收到部分流式内容时禁止重新拼接一次完整回答。
+                    raise LLMError(
+                        exc.message,
+                        category=exc.category,
+                        status=exc.status,
+                        retryable=False,
+                        retry_after=exc.retry_after,
+                    ) from exc
+                if not exc.retryable or attempt >= max_attempts:
+                    raise
+                await asyncio.sleep(_delay(exc, attempt))
         if finish is FinishReason.UNKNOWN:
             raise LLMProtocolError("流式响应未正常结束")
         if (
@@ -159,30 +194,64 @@ class LLMService:
         if finish is FinishReason.TOOL_CALLS and not calls:
             raise LLMProtocolError("流式响应声明工具调用但缺少工具数据")
         text = "".join(text_parts)
+        native: dict[str, Any] = {}
+        ordered = [block for _, block in sorted(native_blocks, key=lambda item: item[0])]
+        if ordered:
+            if self.provider.format_name == "anthropic":
+                native = {"content": ordered}
+            elif self.provider.format_name == "gemini":
+                native = {"parts": ordered}
+        assistant = assistant_message(text, calls)
+        if thinking_parts:
+            assistant = dataclasses.replace(
+                assistant, parts=tuple(thinking_parts) + assistant.parts
+            )
+        if native:
+            assistant = dataclasses.replace(assistant, native=native)
         return LLMResponse(
             text=text,
             tool_calls=calls,
             finish_reason=finish,
             usage=usage,
-            assistant=assistant_message(text, calls),
-            native={},
+            assistant=assistant,
+            native=native,
         )
 
     async def _resolve_images(self, request: LLMRequest) -> LLMRequest:
         if self.media is None:
             return request
-        messages: list[Message] = []
+        media = self.media
+        limit = media.settings.max_agent_bytes
         total_bytes = 0
+
+        async def resolve_image(image: ImagePart) -> ImagePart:
+            nonlocal total_bytes
+            if image.url and image.data is None:
+                blob = await media.fetch(image.url)
+                total_bytes += len(blob.data)
+                if total_bytes > limit:
+                    raise LLMProtocolError("单次请求图片总量超过上限")
+                return ImagePart(data=blob.data, mime_type=blob.mime_type)
+            if image.data is not None:
+                total_bytes += len(image.data)
+                if total_bytes > limit:
+                    raise LLMProtocolError("单次请求图片总量超过上限")
+            return image
+
+        messages: list[Message] = []
         for message in request.messages:
             parts: list = []
             for part in message.parts:
-                if isinstance(part, ImagePart) and part.url and part.data is None:
-                    blob = await self.media.fetch(part.url)
-                    total_bytes += len(blob.data)
-                    if total_bytes > self.media.settings.max_agent_bytes:
-                        raise LLMProtocolError("单次请求图片总量超过上限")
+                if isinstance(part, ImagePart):
+                    parts.append(await resolve_image(part))
+                elif isinstance(part, ToolResultPart):
+                    images = tuple(
+                        [await resolve_image(image) for image in part.result.images]
+                    )
                     parts.append(
-                        ImagePart(data=blob.data, mime_type=blob.mime_type)
+                        ToolResultPart(
+                            dataclasses.replace(part.result, images=images)
+                        )
                     )
                 else:
                     parts.append(part)

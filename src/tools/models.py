@@ -69,6 +69,7 @@ class ToolPolicy:
     allowed_in_dm: bool = True
     requires_admin: bool = False
     required_permissions: tuple[str, ...] = ()
+    concurrent_safe: bool = False
     enabled: bool = True
 
 
@@ -93,6 +94,7 @@ class ToolResultRecord:
     truncated: bool = False
     execution_id: str = ""
     images: tuple[ImagePart, ...] = ()
+    provider_id: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -112,6 +114,7 @@ class ToolResultRecord:
             content=content,
             is_error=not self.ok,
             images=self.images,
+            provider_id=self.provider_id,
         )
 
 

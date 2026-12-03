@@ -61,7 +61,9 @@ def test_take_is_atomic_and_unique() -> None:
     cache = CheckpointCache(max_items=4, max_messages=100, ttl=10, clock=lambda: clock[0])
     key = make_key()
     cache.put(make_checkpoint(key))
+    assert cache.held_messages == 2
     assert cache.take(key) is not None
+    assert cache.held_messages == 0
     assert cache.take(key) is None
 
 

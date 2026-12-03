@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import base64
-import hashlib
+import copy
+import itertools
 import json
 from typing import Any, AsyncIterator, Mapping
 
@@ -59,13 +60,17 @@ class GeminiProvider(BaseProvider):
 
     async def stream(self, request: LLMRequest) -> AsyncIterator[LLMDelta]:
         body = self._build_body(request)
+        call_counter = itertools.count()
+        stream_parts: list[dict[str, Any]] = []
         async for event in self.transport.post_sse(
             self._url(stream=True),
             self._headers(request, stream=True),
             body,
         ):
             data = _decode_event(event)
-            for delta in self._parse_stream_event(data):
+            for delta in self._parse_stream_event(
+                data, call_counter, stream_parts
+            ):
                 yield delta
 
     def _url(self, *, stream: bool) -> str:
@@ -143,17 +148,17 @@ class GeminiProvider(BaseProvider):
         if message.role is Role.TOOL:
             parts: list[dict[str, Any]] = []
             for result in message.tool_results():
-                parts.append(
-                    {
-                        "functionResponse": {
-                            "name": result.name,
-                            "response": {
-                                "content": result.content,
-                                "is_error": result.is_error,
-                            },
-                        }
-                    }
-                )
+                response: dict[str, Any] = {
+                    "name": result.name,
+                    "response": {
+                        "content": result.content,
+                        "is_error": result.is_error,
+                    },
+                }
+                # Gemini 原生调用带 ID 时必须回传同一 ID；没有 ID 时不伪造。
+                if result.provider_id:
+                    response["id"] = result.provider_id
+                parts.append({"functionResponse": response})
                 for image in result.images:
                     if image.data is None:
                         continue
@@ -169,6 +174,14 @@ class GeminiProvider(BaseProvider):
                     )
             return "user", parts
         if message.role is Role.ASSISTANT:
+            native_parts = (
+                message.native.get("parts")
+                if isinstance(message.native, Mapping)
+                else None
+            )
+            if isinstance(native_parts, list):
+                # 原生 model turn 原样回传，保留 part 顺序、签名和扩展字段。
+                return "model", copy.deepcopy(native_parts)
             parts: list[dict[str, Any]] = []
             for part in message.parts:
                 if isinstance(part, TextPart):
@@ -204,8 +217,8 @@ class GeminiProvider(BaseProvider):
                     raise LLMProtocolError("Gemini 图片必须先由 Media Service 解析")
                 parts.append(
                     {
-                        "inline_data": {
-                            "mime_type": part.mime_type,
+                        "inlineData": {
+                            "mimeType": part.mime_type,
                             "data": base64.b64encode(part.data).decode("ascii"),
                         }
                     }
@@ -227,13 +240,8 @@ class GeminiProvider(BaseProvider):
         candidate = candidates[0]
         content = candidate.get("content") or {}
         parts = content.get("parts") or []
-        text, thinking, calls = _parse_parts(parts)
+        text, calls, assistant_parts = _parse_parts(parts)
         finish = _gemini_finish(candidate.get("finishReason"), bool(calls))
-        assistant_parts: list[Any] = []
-        if text:
-            assistant_parts.append(TextPart(text))
-        assistant_parts.extend(thinking)
-        assistant_parts.extend(ToolCallPart(call) for call in calls)
         return LLMResponse(
             text=text,
             tool_calls=calls,
@@ -241,13 +249,18 @@ class GeminiProvider(BaseProvider):
             usage=_gemini_usage(data.get("usageMetadata")),
             assistant=Message(
                 role=Role.ASSISTANT,
-                parts=tuple(assistant_parts),
-                native=content,
+                parts=assistant_parts,
+                native={"parts": parts},
             ),
             native=data,
         )
 
-    def _parse_stream_event(self, data: Mapping[str, Any]) -> list[LLMDelta]:
+    def _parse_stream_event(
+        self,
+        data: Mapping[str, Any],
+        call_counter: Any,
+        stream_parts: list[dict[str, Any]],
+    ) -> list[LLMDelta]:
         if "error" in data:
             raise LLMError("Gemini 流式返回错误", retryable=False)
         deltas: list[LLMDelta] = []
@@ -255,31 +268,69 @@ class GeminiProvider(BaseProvider):
         if isinstance(candidates, list) and candidates:
             candidate = candidates[0]
             content = candidate.get("content") or {}
-            for index, part in enumerate(content.get("parts") or []):
-                if "text" in part and not part.get("thought"):
-                    deltas.append(LLMDelta(text=str(part.get("text") or "")))
-                elif "functionCall" in part:
+            for part in content.get("parts") or []:
+                part_index = len(stream_parts)
+                raw_part = copy.deepcopy(part)
+                stream_parts.append(raw_part)
+                emitted = False
+                if "text" in part:
+                    text = str(part.get("text") or "")
+                    if part.get("thought"):
+                        deltas.append(
+                            LLMDelta(
+                                thinking=ThinkingPart(
+                                    text=text,
+                                    signature=part.get("thoughtSignature"),
+                                ),
+                                native_block=raw_part,
+                                native_index=part_index,
+                            )
+                        )
+                    else:
+                        deltas.append(
+                            LLMDelta(
+                                text=text,
+                                native_block=raw_part,
+                                native_index=part_index,
+                            )
+                        )
+                    emitted = True
+                if "functionCall" in part:
                     call = part["functionCall"]
                     name = call.get("name") or "unknown"
                     arguments = call.get("args") or {}
                     encoded = json.dumps(
                         arguments, ensure_ascii=False, sort_keys=True
                     )
-                    index = int(
-                        hashlib.sha1(
-                            f"{name}:{encoded}".encode("utf-8")
-                        ).hexdigest()[:8],
-                        16,
-                    )
+                    call_index = next(call_counter)
+                    native_id = call.get("id")
                     deltas.append(
                         LLMDelta(
                             tool_call=ToolCallDelta(
-                                index=index,
-                                id=f"gemini-{index}",
+                                index=call_index,
+                                id=(
+                                    str(native_id)
+                                    if native_id
+                                    else f"gemini-{call_index}"
+                                ),
                                 name=name,
                                 arguments_delta=encoded,
                                 replace_arguments=True,
-                            )
+                                native=raw_part,
+                                provider_id=(
+                                    str(native_id) if native_id else None
+                                ),
+                            ),
+                            native_block=raw_part,
+                            native_index=part_index,
+                        )
+                          )
+                    emitted = True
+                if not emitted:
+                    deltas.append(
+                        LLMDelta(
+                            native_block=raw_part,
+                            native_index=part_index,
                         )
                     )
             finish = _gemini_finish(
@@ -308,15 +359,15 @@ def _decode_event(event: SSEEvent) -> dict[str, Any]:
 
 def _parse_parts(
     parts: list[dict[str, Any]],
-) -> tuple[str, tuple[ThinkingPart, ...], tuple[ToolCall, ...]]:
+) -> tuple[str, tuple[ToolCall, ...], tuple[Any, ...]]:
     text_parts: list[str] = []
-    thinking: list[ThinkingPart] = []
     calls: list[ToolCall] = []
+    assistant_parts: list[Any] = []
     for index, part in enumerate(parts):
         if "text" in part:
             text = str(part.get("text") or "")
             if part.get("thought"):
-                thinking.append(
+                assistant_parts.append(
                     ThinkingPart(
                         text=text,
                         signature=part.get("thoughtSignature"),
@@ -324,6 +375,7 @@ def _parse_parts(
                 )
             else:
                 text_parts.append(text)
+                assistant_parts.append(TextPart(text))
         if "functionCall" in part:
             call = part["functionCall"]
             name = call.get("name")
@@ -332,15 +384,17 @@ def _parse_parts(
             args = call.get("args") or {}
             if not isinstance(args, dict):
                 raise LLMProtocolError("Gemini 工具参数必须是对象")
-            calls.append(
-                ToolCall(
-                    id=f"gemini-{index}",
-                    name=str(name),
-                    arguments=args,
-                    native=part,
-                )
+            native_id = call.get("id")
+            tool_call = ToolCall(
+                id=str(native_id) if native_id else f"gemini-{index}",
+                name=str(name),
+                arguments=args,
+                native=part,
+                provider_id=str(native_id) if native_id else None,
             )
-    return "".join(text_parts), tuple(thinking), tuple(calls)
+            calls.append(tool_call)
+            assistant_parts.append(ToolCallPart(tool_call))
+    return "".join(text_parts), tuple(calls), tuple(assistant_parts)
 
 
 def _gemini_finish(value: Any, has_tools: bool) -> FinishReason:

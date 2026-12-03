@@ -58,6 +58,12 @@ class BaseTool(ABC):
     def required_permissions(self) -> List[str]:
         return []
 
+    @property
+    def concurrent_safe(self) -> bool:
+        """只有确认彼此独立的只读工具才允许同批并发。"""
+
+        return False
+
     @abstractmethod
     async def execute(self, **kwargs) -> str:
         """执行逻辑"""
