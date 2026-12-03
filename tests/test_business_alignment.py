@@ -331,13 +331,13 @@ async def test_summary_rejects_invalid_members_before_confirmation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_native_chat_initializes_without_custom_prompt_files(tmp_path) -> None:
+async def test_native_chat_initializes_without_prefix_prompt_files(tmp_path) -> None:
     prompt = tmp_path / "chat.txt"
     prompt.write_text("system", encoding="utf-8")
     chat = ChatSettings(
         prompt_file=str(prompt),
-        custom_prompt_1_file=str(tmp_path / "missing-1.txt"),
-        custom_prompt_2_file=str(tmp_path / "missing-2.txt"),
+        prefix_prompt_file=str(tmp_path / "missing-prefix.txt"),
+        tool_retry_prefix_prompt_file=str(tmp_path / "missing-retry-prefix.txt"),
     )
     config = SimpleNamespace(
         llm=LLMSettings(model="test-model", tool_call_mode="native"),
@@ -352,19 +352,19 @@ async def test_native_chat_initializes_without_custom_prompt_files(tmp_path) -> 
         media=SimpleNamespace(settings=MediaSettings()),
     )
     assert cog.system_prompt == "system"
-    assert cog.custom_prompt_1 == ""
-    assert cog.custom_prompt_2 == ""
+    assert cog.prefix_prompt == ""
+    assert cog.tool_retry_prefix_prompt == ""
     await cog.close()
 
 
 @pytest.mark.asyncio
-async def test_disabled_chat_initializes_without_custom_prompt_files(tmp_path) -> None:
+async def test_disabled_chat_initializes_without_prefix_prompt_files(tmp_path) -> None:
     prompt = tmp_path / "chat.txt"
     prompt.write_text("system", encoding="utf-8")
     chat = ChatSettings(
         prompt_file=str(prompt),
-        custom_prompt_1_file=str(tmp_path / "missing-1.txt"),
-        custom_prompt_2_file=str(tmp_path / "missing-2.txt"),
+        prefix_prompt_file=str(tmp_path / "missing-prefix.txt"),
+        tool_retry_prefix_prompt_file=str(tmp_path / "missing-retry-prefix.txt"),
     )
     config = SimpleNamespace(
         llm=LLMSettings(model="test-model", tool_call_mode="disabled"),
@@ -379,18 +379,18 @@ async def test_disabled_chat_initializes_without_custom_prompt_files(tmp_path) -
         media=SimpleNamespace(settings=MediaSettings()),
     )
     assert cog.system_prompt == "system"
-    assert cog.custom_prompt_1 == ""
-    assert cog.custom_prompt_2 == ""
+    assert cog.prefix_prompt == ""
+    assert cog.tool_retry_prefix_prompt == ""
     await cog.close()
 
 
-def test_custom_chat_requires_custom_prompt_files(tmp_path) -> None:
+def test_custom_chat_requires_prefix_prompt_files(tmp_path) -> None:
     prompt = tmp_path / "chat.txt"
     prompt.write_text("system", encoding="utf-8")
     chat = ChatSettings(
         prompt_file=str(prompt),
-        custom_prompt_1_file=str(tmp_path / "missing-1.txt"),
-        custom_prompt_2_file=str(tmp_path / "missing-2.txt"),
+        prefix_prompt_file=str(tmp_path / "missing-prefix.txt"),
+        tool_retry_prefix_prompt_file=str(tmp_path / "missing-retry-prefix.txt"),
     )
     with pytest.raises(ConfigError):
         load_chat_prompts(chat, "custom")

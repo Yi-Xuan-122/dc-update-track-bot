@@ -41,6 +41,33 @@ class FakeLLM:
         return self.responses.pop(0)
 
 
+class RecordingLLM(FakeLLM):
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        super().__init__(responses)
+        self.requests: list[Any] = []
+
+    async def complete(
+        self, request: Any, *, attempts: int | None = None
+    ) -> LLMResponse:
+        self.requests.append(request)
+        return await super().complete(request, attempts=attempts)
+
+
+def only_text(message: Message) -> str:
+    assert message.parts
+    part = message.parts[0]
+    assert isinstance(part, TextPart)
+    return part.text
+
+
+def text_messages(messages: tuple[Message, ...]) -> list[str]:
+    return [
+        only_text(message)
+        for message in messages
+        if len(message.parts) == 1 and isinstance(message.parts[0], TextPart)
+    ]
+
+
 class FakeTools:
     def __init__(self) -> None:
         self.executed: list[str] = []
@@ -359,8 +386,8 @@ async def test_custom_tool_loop_completes() -> None:
         AgentRequest(
             messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
             tool_mode="custom",
-            custom_prompt_1="continue",
-            custom_prompt_2="fix",
+            prefix_prompt="continue",
+            tool_retry_prefix_prompt="fix",
         ),
         context(),
     )
@@ -368,6 +395,110 @@ async def test_custom_tool_loop_completes() -> None:
     assert result.text == "done"
     assert result.tool_calls == 1
     assert tools.executed == ["echo"]
+
+
+@pytest.mark.asyncio
+async def test_custom_prefix_positions_match_rename_baseline() -> None:
+    """解析失败用 Retry Prefix，工具结果后用普通 Prefix。"""
+
+    llm = RecordingLLM(
+        [
+            LLMResponse(
+                text="<custom_tool_call>bad</custom_tool_call>",
+                tool_calls=(),
+                finish_reason=FinishReason.COMPLETED,
+                usage=Usage(),
+                assistant=Message(role=Role.ASSISTANT, parts=()),
+            ),
+            LLMResponse(
+                text='<custom_tool_call>name="echo", "text"="hi"</custom_tool_call>',
+                tool_calls=(),
+                finish_reason=FinishReason.COMPLETED,
+                usage=Usage(),
+                assistant=Message(role=Role.ASSISTANT, parts=()),
+            ),
+            text_response(),
+        ]
+    )
+    service = AgentService(
+        llm, FakeTools(), AgentSettings(max_tool_rounds=4)  # type: ignore[arg-type]
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(
+                Message(role=Role.USER, parts=(TextPart("go"),)),
+                # Chat 在调用 Agent 前追加初始 Prefix，与 chat_src 一致。
+                Message(
+                    role=Role.ASSISTANT,
+                    parts=(TextPart("ASSISTANT-PREFIX"),),
+                ),
+            ),
+            tool_mode="custom",
+            prefix_prompt="ASSISTANT-PREFIX",
+            tool_retry_prefix_prompt="RETRY-PREFIX",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+    # 解析失败与真实调用各计一次工具调用。
+    assert result.tool_calls == 2
+
+    first, second, third = (request.messages for request in llm.requests)
+    assert first[-1].role is Role.ASSISTANT
+    assert only_text(first[-1]) == "ASSISTANT-PREFIX"
+
+    # 解析失败：先追加用户错误提示，再追加 Retry Prefix。
+    assert second[-2].role is Role.USER
+    assert second[-1].role is Role.ASSISTANT
+    assert only_text(second[-1]) == "RETRY-PREFIX"
+    assert text_messages(second).count("ASSISTANT-PREFIX") == 1
+
+    # 工具结果：先追加用户结果，再追加普通 Prefix。
+    assert third[-2].role is Role.USER
+    assert third[-1].role is Role.ASSISTANT
+    assert only_text(third[-1]) == "ASSISTANT-PREFIX"
+    assert text_messages(third).count("RETRY-PREFIX") == 1
+
+
+@pytest.mark.asyncio
+async def test_custom_empty_prefix_is_not_appended() -> None:
+    """空字符串 Prefix 不产生空的 assistant 消息。"""
+
+    llm = RecordingLLM(
+        [
+            LLMResponse(
+                text="<custom_tool_call>bad</custom_tool_call>",
+                tool_calls=(),
+                finish_reason=FinishReason.COMPLETED,
+                usage=Usage(),
+                assistant=Message(role=Role.ASSISTANT, parts=()),
+            ),
+            LLMResponse(
+                text='<custom_tool_call>name="echo", "text"="hi"</custom_tool_call>',
+                tool_calls=(),
+                finish_reason=FinishReason.COMPLETED,
+                usage=Usage(),
+                assistant=Message(role=Role.ASSISTANT, parts=()),
+            ),
+            text_response(),
+        ]
+    )
+    service = AgentService(
+        llm, FakeTools(), AgentSettings(max_tool_rounds=4)  # type: ignore[arg-type]
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="custom",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+
+    second = llm.requests[1].messages
+    assert second[-1].role is Role.USER
+    third = llm.requests[2].messages
+    assert third[-1].role is Role.USER
 
 
 @pytest.mark.asyncio

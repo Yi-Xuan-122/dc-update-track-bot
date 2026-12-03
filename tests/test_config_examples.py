@@ -23,8 +23,8 @@ EXAMPLES = ROOT / "config" / "examples"
 
 PROMPT_EXAMPLES = {
     "chat_prompt.txt": "chat_prompt.txt.example",
-    "chat_custom_1.txt": "chat_custom_1.txt.example",
-    "chat_custom_2.txt": "chat_custom_2.txt.example",
+    "chat_prefix_prompt.txt": "chat_prefix_prompt.txt.example",
+    "chat_tool_retry_prefix_prompt.txt": "chat_tool_retry_prefix_prompt.txt.example",
     "custom_tool_prompt.txt": "custom_tool_prompt.txt.example",
     "summary_prompt.txt": "summary_prompt.txt.example",
 }
@@ -59,12 +59,16 @@ def _chat_env(target: Path, mode: str, custom: bool = True) -> dict[str, str]:
     env["CHAT_PROMPT_FILE"] = str(target / "chat_prompt.txt")
     env["SUMMARY_PROMPT_FILE"] = str(target / "summary_prompt.txt")
     if custom:
-        env["CHAT_CUSTOM_1_FILE"] = str(target / "chat_custom_1.txt")
-        env["CHAT_CUSTOM_2_FILE"] = str(target / "chat_custom_2.txt")
+        env["CHAT_PREFIX_PROMPT_FILE"] = str(target / "chat_prefix_prompt.txt")
+        env["CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE"] = str(
+            target / "chat_tool_retry_prefix_prompt.txt"
+        )
         env["CUSTOM_TOOL_PROMPT_FILE"] = str(target / "custom_tool_prompt.txt")
     else:
-        env["CHAT_CUSTOM_1_FILE"] = str(target / "missing-1.txt")
-        env["CHAT_CUSTOM_2_FILE"] = str(target / "missing-2.txt")
+        env["CHAT_PREFIX_PROMPT_FILE"] = str(target / "missing-prefix.txt")
+        env["CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE"] = str(
+            target / "missing-retry-prefix.txt"
+        )
         env["CUSTOM_TOOL_PROMPT_FILE"] = str(target / "missing-tool.txt")
     return env
 
@@ -77,7 +81,7 @@ def test_prompt_examples_are_present_and_not_placeholders() -> None:
         assert text != "", f"示例文件为空: {example}"
         # 提示词会被整段发送，注释行会改变提示词语义。
         assert not text.lstrip().startswith("#"), f"示例不得以注释开头: {example}"
-        if name != "chat_custom_2.txt":
+        if name != "chat_tool_retry_prefix_prompt.txt":
             assert text.strip(), f"示例只有空白: {example}"
 
 
@@ -112,12 +116,16 @@ def test_custom_mode_loads_all_public_prompts(tmp_path) -> None:
         config.chat, config.llm.tool_call_mode
     )
     assert prompt == (tmp_path / "chat_prompt.txt").read_text(encoding="utf-8")
-    assert first == (tmp_path / "chat_custom_1.txt").read_text(encoding="utf-8")
-    assert second == (tmp_path / "chat_custom_2.txt").read_text(encoding="utf-8")
+    assert first == (tmp_path / "chat_prefix_prompt.txt").read_text(
+        encoding="utf-8"
+    )
+    assert second == (
+        tmp_path / "chat_tool_retry_prefix_prompt.txt"
+    ).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("mode", ["native", "disabled"])
-def test_native_and_disabled_do_not_need_custom_prompts(tmp_path, mode) -> None:
+def test_native_and_disabled_do_not_need_prefix_prompts(tmp_path, mode) -> None:
     _copy_examples(tmp_path, ("chat_prompt.txt", "summary_prompt.txt"))
     env = _chat_env(tmp_path, mode, custom=False)
     config = load_config(env=env, runtime_file=None, require_secrets=True)
@@ -130,7 +138,11 @@ def test_native_and_disabled_do_not_need_custom_prompts(tmp_path, mode) -> None:
 
 @pytest.mark.parametrize(
     "missing",
-    ["chat_custom_1.txt", "chat_custom_2.txt", "custom_tool_prompt.txt"],
+    [
+        "chat_prefix_prompt.txt",
+        "chat_tool_retry_prefix_prompt.txt",
+        "custom_tool_prompt.txt",
+    ],
 )
 def test_custom_mode_requires_each_prompt(tmp_path, missing: str) -> None:
     _copy_examples(tmp_path)

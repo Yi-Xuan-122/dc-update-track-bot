@@ -109,8 +109,8 @@ class AgentRequest:
     messages: tuple[Message, ...]
     system: str | None = None
     tool_mode: str = "disabled"
-    custom_prompt_1: str = ""
-    custom_prompt_2: str = ""
+    prefix_prompt: str = ""
+    tool_retry_prefix_prompt: str = ""
     max_rounds: int = 16
     max_calls: int = 64
     stop_sequences: tuple[str, ...] = ()

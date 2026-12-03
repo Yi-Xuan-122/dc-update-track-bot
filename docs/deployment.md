@@ -34,8 +34,8 @@
 2. 准备 `config/` 下的私有文件：
 
    - `chat_prompt.txt`：Chat 启用时必需，Native 与 Disabled 模式同样需要。
-   - `chat_custom_1.txt`、`chat_custom_2.txt`、`custom_tool_prompt.txt`：
-     仅 `TOOL_CALL_MODE=custom` 时必需。
+   - `chat_prefix_prompt.txt`、`chat_tool_retry_prefix_prompt.txt`、
+     `custom_tool_prompt.txt`：仅 `TOOL_CALL_MODE=custom` 时必需。
    - `summary_prompt.txt`：Summary 启用时必需。
    - `mcp.json`：`MCP_ENABLED=1` 时必需。
    - `runtime.env`：可选，用于热更；不可热更键不得写入。
@@ -50,8 +50,8 @@
    cp config/examples/runtime.env.example config/runtime.env
 
    # 仅 TOOL_CALL_MODE=custom 时需要
-   cp config/examples/chat_custom_1.txt.example config/chat_custom_1.txt
-   cp config/examples/chat_custom_2.txt.example config/chat_custom_2.txt
+   cp config/examples/chat_prefix_prompt.txt.example config/chat_prefix_prompt.txt
+   cp config/examples/chat_tool_retry_prefix_prompt.txt.example config/chat_tool_retry_prefix_prompt.txt
    cp config/examples/custom_tool_prompt.txt.example config/custom_tool_prompt.txt
    ```
 
@@ -63,6 +63,13 @@
    `./config` 到 `/app/config`。示例文件位于 `config/examples/`。
    各提示词的作用、消息角色与工具模式对应关系见
    [配置与提示词文件](configuration.md)。
+
+   从旧版仓库升级时，先在旧仓库之外运行
+   `python scripts/migrate_config.py --source <旧仓库> --output <新目录>`。
+   脚本只静态解析旧 `.env` 与旧提示词模块，不执行旧代码，不覆盖旧配置，
+   不修改数据库。迁移完成后按 `migration-report.md` 核对
+   `CHAT_PREFIX_PROMPT_FILE` 与 `CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE` 指向
+   的新文件。
 
 3. 不要提交 `.env`、`config/`、`src/chat/chat_env.py` 与
    `src/summary/summary_env.py`。这些路径已被 `.gitignore` 与

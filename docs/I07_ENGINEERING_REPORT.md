@@ -166,3 +166,18 @@ requirements.lock 与当前环境一致。
 - 未执行生产镜像构建与容器内依赖安装验证。
 - `docs/configuration.md` 共 238 行，超过单次写入 200 行的建议值；
   内容已分段核对，未截断。
+
+
+## 10. 后续命名规范化（本轮补充）
+
+后续轮次按实际语义重命名了两个 Custom Prompt。第 7 节“不新增配置迁移
+工具”的结论同时被取代：迁移脚本已放置在 `scripts/migrate_config.py`。
+
+| 旧名称 | 新名称 |
+| --- | --- |
+| `CUSTOM_PROMPT_1`、`custom_prompt_1` | `PREFIX_PROMPT`、`prefix_prompt` |
+| `CHAT_CUSTOM_1_FILE`、`chat_custom_1.txt` | `CHAT_PREFIX_PROMPT_FILE`、`chat_prefix_prompt.txt` |
+| `CUSTOM_PROMPT_2`、`custom_prompt_2` | `TOOL_RETRY_PREFIX_PROMPT`、`tool_retry_prefix_prompt` |
+| `CHAT_CUSTOM_2_FILE`、`chat_custom_2.txt` | `CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE`、`chat_tool_retry_prefix_prompt.txt` |
+
+本节之前的文件名与结论保留为历史记录，不再代表当前配置。

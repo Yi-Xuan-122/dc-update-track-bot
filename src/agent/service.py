@@ -446,11 +446,15 @@ class AgentService:
                                 ),
                             )
                         )
-                        if request.custom_prompt_2:
+                        if request.tool_retry_prefix_prompt:
                             messages.append(
                                 Message(
                                     role=Role.ASSISTANT,
-                                    parts=(TextPart(request.custom_prompt_2),),
+                                    parts=(
+                                        TextPart(
+                                            request.tool_retry_prefix_prompt
+                                        ),
+                                    ),
                                 )
                             )
                         state = _advance(state, AgentState.REQUESTING)
@@ -489,11 +493,11 @@ class AgentService:
                     messages.append(
                         Message(role=Role.USER, parts=tuple(parts))
                     )
-                    if request.custom_prompt_1:
+                    if request.prefix_prompt:
                         messages.append(
                             Message(
                                 role=Role.ASSISTANT,
-                                parts=(TextPart(request.custom_prompt_1),),
+                                parts=(TextPart(request.prefix_prompt),),
                             )
                         )
                     state = _advance(state, AgentState.TOOL_RESULT)

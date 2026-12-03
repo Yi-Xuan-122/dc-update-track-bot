@@ -98,8 +98,8 @@ class ChatSettings:
     enabled: bool = False
     prompt_file: str = "config/chat_prompt.txt"
     custom_tool_prompt_file: str = "config/custom_tool_prompt.txt"
-    custom_prompt_1_file: str = "config/chat_custom_1.txt"
-    custom_prompt_2_file: str = "config/chat_custom_2.txt"
+    prefix_prompt_file: str = "config/chat_prefix_prompt.txt"
+    tool_retry_prefix_prompt_file: str = "config/chat_tool_retry_prefix_prompt.txt"
     image_view: bool = False
     history_limit: int = 100
     history_timeout: float = 60.0
@@ -341,7 +341,7 @@ _KNOWN_KEYS = frozenset(
         "SUMMARY_HISTORY_TIMEOUT",
         "LLM_CHAT_SETUP", "CHAT_PROMPT_FILE", "CUSTOM_TOOL_PROMPT_FILE",
         "CHAT_HISTORY_LIMIT", "CHAT_HISTORY_TIMEOUT", "CHAT_MAX_TOOL_ROUNDS",
-        "CHAT_CUSTOM_1_FILE", "CHAT_CUSTOM_2_FILE",
+        "CHAT_PREFIX_PROMPT_FILE", "CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE",
         "ENABLE_CUSTOM_TOOLS", "SEARXNG_URL", "IMG_VIEW", "UTC_ZONE",
         "LOTTERY_SETUP", "LOTTERY_DEFAULT_ROLE_ID",
         "LOTTERY_PREVIEW_LIMIT", "LOTTERY_PREVIEW_TTL",
@@ -649,11 +649,15 @@ def _build_chat(raw: Mapping[str, str]) -> ChatSettings:
         custom_tool_prompt_file=_clean_text(
             _get(raw, "CUSTOM_TOOL_PROMPT_FILE", "config/custom_tool_prompt.txt")
         ),
-        custom_prompt_1_file=_clean_text(
-            _get(raw, "CHAT_CUSTOM_1_FILE", "config/chat_custom_1.txt")
+        prefix_prompt_file=_clean_text(
+            _get(raw, "CHAT_PREFIX_PROMPT_FILE", "config/chat_prefix_prompt.txt")
         ),
-        custom_prompt_2_file=_clean_text(
-            _get(raw, "CHAT_CUSTOM_2_FILE", "config/chat_custom_2.txt")
+        tool_retry_prefix_prompt_file=_clean_text(
+            _get(
+                raw,
+                "CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE",
+                "config/chat_tool_retry_prefix_prompt.txt",
+            )
         ),
         image_view=_parse_bool(_get(raw, "IMG_VIEW"), "IMG_VIEW"),
         history_limit=_parse_int(
@@ -1135,12 +1139,12 @@ def _validate_enabled(config: AppConfig, require_secrets: bool) -> None:
         if not os.path.isfile(config.chat.prompt_file):
             raise ConfigError(f"聊天提示词文件不存在: {config.chat.prompt_file}")
         if config.llm.tool_call_mode == "custom":
-            custom_files = (
-                config.chat.custom_prompt_1_file,
-                config.chat.custom_prompt_2_file,
+            prefix_files = (
+                config.chat.prefix_prompt_file,
+                config.chat.tool_retry_prefix_prompt_file,
                 config.chat.custom_tool_prompt_file,
             )
-            for path in custom_files:
+            for path in prefix_files:
                 if not os.path.isfile(path):
                     raise ConfigError(f"Custom 提示词文件不存在: {path}")
     if config.summary.enabled and not os.path.isfile(config.summary.prompt_file):

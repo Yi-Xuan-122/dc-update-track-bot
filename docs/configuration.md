@@ -11,8 +11,8 @@
 | `.env` | 全部已知键 | `src/config.py::_load_values` | 启动时 |
 | `config/runtime.env` | 可热更键 | `src/config.py::_load_values` | 可选 |
 | `config/chat_prompt.txt` | `CHAT_PROMPT_FILE` | `src/chat/chat_src.py::load_chat_prompts` | `LLM_CHAT_SETUP=1` |
-| `config/chat_custom_1.txt` | `CHAT_CUSTOM_1_FILE` | 同上 | Chat 启用且 `TOOL_CALL_MODE=custom` |
-| `config/chat_custom_2.txt` | `CHAT_CUSTOM_2_FILE` | 同上 | 同上 |
+| `config/chat_prefix_prompt.txt` | `CHAT_PREFIX_PROMPT_FILE` | 同上 | Chat 启用且 `TOOL_CALL_MODE=custom` |
+| `config/chat_tool_retry_prefix_prompt.txt` | `CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE` | 同上 | 同上 |
 | `config/custom_tool_prompt.txt` | `CUSTOM_TOOL_PROMPT_FILE` | `src/tools/runtime.py::custom_tools_prompt` | 同上，且存在可见工具 |
 | `config/summary_prompt.txt` | `SUMMARY_PROMPT_FILE` | `src/summary/summary_command.py` | `SUMMARY_SETUP=1` |
 | `config/mcp.json` | `MCP_CONFIG_FILE` | `src/mcp/config.py::load_mcp_config` | `MCP_ENABLED=1` |
@@ -21,7 +21,7 @@
 
 启动校验由 `src/config.py::_validate_enabled` 执行，只在对应功能启用时
 检查文件是否存在。Chat 启用时校验 `chat_prompt.txt`；仅在
-`TOOL_CALL_MODE=custom` 时额外校验两个 Custom Prompt 与
+`TOOL_CALL_MODE=custom` 时额外校验两个 Prefix Prompt 与
 `custom_tool_prompt.txt`；Summary 启用时校验 `summary_prompt.txt`；
 MCP 启用时校验 `mcp.json`。
 
@@ -50,13 +50,13 @@ MCP 启用时校验 `mcp.json`。
 
 ## 3. 工具模式与文件的对应关系
 
-| 模式 | Chat Prompt | Custom Prompt 1/2 | Custom Tool Prompt | 说明 |
+| 模式 | Chat Prompt | Prefix Prompt | Custom Tool Prompt | 说明 |
 | --- | --- | --- | --- | --- |
 | `native` | 必需 | 不使用 | 不使用 | 使用 provider 原生工具协议 |
 | `custom` | 必需 | 必需 | 必需 | 使用文本标记触发工具 |
 | `disabled` | 必需 | 不使用 | 不使用 | 不提供任何工具 |
 
-`native` 与 `disabled` 模式不会读取 Custom 相关文件，也允许这些路径
+`native` 与 `disabled` 模式不会读取 Prefix 相关文件，也允许这些路径
 不存在。`custom` 模式下，`custom_tool_prompt.txt` 只在存在可见工具且
 `custom_tools_prompt` 被调用时读取。
 
@@ -83,22 +83,23 @@ Custom 模式还受以下键影响：
 
 读取时机：Chat Cog 构造时与 L1 热更时。
 
-### 4.2 `chat_custom_1.txt`
+### 4.2 `chat_prefix_prompt.txt`
 
-仅 `custom` 模式读取，作为 Assistant Prefill 使用。内容会作为
+仅 `custom` 模式读取，作为 Assistant Prefix Prompt 使用。内容会作为
 assistant 消息插入两处：
 
 1. 请求开始时，追加在历史记录之后，给出思维链或输出格式的起始骨架。
 2. 每次工具执行完成后，追加在工具结果之后，把对话引导回调用格式。
+   工具实际执行结果为失败时也按同样位置追加。
 
 读取时机：Chat Cog 构造时与 L1 热更时。
 
-### 4.3 `chat_custom_2.txt`
+### 4.3 `chat_tool_retry_prefix_prompt.txt`
 
-仅 `custom` 模式读取，同样作为 Assistant Prefill。当模型输出的
+仅 `custom` 模式读取，作为 Tool Retry Prefix Prompt 使用。当模型输出的
 `<custom_tool_call>` 内容无法被 `src/tools/custom_parser.py` 解析时，
 程序先追加一条解析错误提示，再追加本文件内容作为 assistant 消息，
-用于纠正后续输出。
+用于后续输出。工具执行失败与普通轮次不使用本文件。
 
 读取时机：Chat Cog 构造时与 L1 热更时。
 
@@ -121,12 +122,12 @@ L1 热更时。
 | 文件 | 进入模型上下文的角色 | 注入位置 |
 | --- | --- | --- |
 | `chat_prompt.txt` | system | 请求的 system 字段 |
-| `chat_custom_1.txt` | assistant | 初始消息末尾与工具结果之后 |
-| `chat_custom_2.txt` | assistant | 工具调用解析失败提示之后 |
+| `chat_prefix_prompt.txt` | assistant | 初始消息末尾与工具结果之后 |
+| `chat_tool_retry_prefix_prompt.txt` | assistant | 工具调用解析失败提示之后 |
 | `custom_tool_prompt.txt` | system | 工具 Schema 之后的 system 末尾 |
 | `summary_prompt.txt` | system | Summary 请求的 system 字段 |
 
-除 system 消息外，两个 Custom Prompt 都是 Assistant Prefill，不是
+除 system 消息外，两个 Prefix Prompt 都以 assistant 消息插入，不是
 system 消息。它们会整段进入模型上下文，因此不能写入 `#` 注释行。
 
 ## 5. Custom 工具调用标记
@@ -181,8 +182,8 @@ cp config/examples/mcp.json.example config/mcp.json
 cp config/examples/runtime.env.example config/runtime.env
 
 # 仅 TOOL_CALL_MODE=custom 时需要
-cp config/examples/chat_custom_1.txt.example config/chat_custom_1.txt
-cp config/examples/chat_custom_2.txt.example config/chat_custom_2.txt
+cp config/examples/chat_prefix_prompt.txt.example config/chat_prefix_prompt.txt
+cp config/examples/chat_tool_retry_prefix_prompt.txt.example config/chat_tool_retry_prefix_prompt.txt
 cp config/examples/custom_tool_prompt.txt.example config/custom_tool_prompt.txt
 ```
 
@@ -190,16 +191,16 @@ cp config/examples/custom_tool_prompt.txt.example config/custom_tool_prompt.txt
 `config/summary_prompt.txt`。这两个文件会被整段作为 system 消息发送，
 不要写入 `#` 注释行或非 Prompt 的说明文字。
 
-`chat_custom_1.txt.example` 与 `chat_custom_2.txt.example` 只保留旧版
-公开示例中的空白骨架；使用者应把它们改成自己的会话引导文本。仓库不
-包含任何私人 Prompt。
+`chat_prefix_prompt.txt.example` 与 `chat_tool_retry_prefix_prompt.txt.example`
+只保留旧版公开示例中的空白骨架；使用者应把它们改成自己的会话引导文本。
+仓库不包含任何私人 Prompt。
 
 ## 8. 离线一致性检查
 
 以下命令不连接 Discord、LLM、MCP 或 MySQL：
 
 ```bash
-python -m pytest -q tests/test_config_examples.py
+python -m pytest -q tests/test_config_examples.py tests/test_config_migration.py
 python scripts/check_dependencies.py
 python scripts/lock_requirements.py --check
 ```
@@ -208,6 +209,10 @@ python scripts/lock_requirements.py --check
 Custom 解析器解析、`mcp.json.example` 可被 `load_mcp_config` 解析、
 `runtime.env.example` 只包含可热更键且不会清空权限，以及
 `load_config` 在 Native、Custom、Disabled 三种模式下的必需性判断。
+
+`tests/test_config_migration.py` 在临时目录构造虚构旧版配置，调用真实的
+`scripts/migrate_config.py` 与新版 `load_config`，核对 Prefix 内容、新路径、
+默认值补全与 Schema 拒绝。
 
 ## 9. 旧版示例的迁移说明
 
@@ -228,6 +233,37 @@ Custom 解析器解析、`mcp.json.example` 可被 `load_mcp_config` 解析、
    `enabled` 为 `false`。未准备对应环境变量时必须删除该占位符。
 6. 旧示例用 `\n` 字面转义表示换行。转换到 `config/examples/*.txt.example`
    时已还原为真实换行，段落结构不变。
+
+### 9.1 命名映射
+
+| 旧名称 | 新名称 |
+| --- | --- |
+| `CUSTOM_PROMPT_1`、`custom_prompt_1` | `PREFIX_PROMPT`、`prefix_prompt` |
+| `CHAT_CUSTOM_1_FILE`、`chat_custom_1.txt` | `CHAT_PREFIX_PROMPT_FILE`、`chat_prefix_prompt.txt` |
+| `CUSTOM_PROMPT_2`、`custom_prompt_2` | `TOOL_RETRY_PREFIX_PROMPT`、`tool_retry_prefix_prompt` |
+| `CHAT_CUSTOM_2_FILE`、`chat_custom_2.txt` | `CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE`、`chat_tool_retry_prefix_prompt.txt` |
+
+`CUSTOM_TOOL_PROMPT`、`CUSTOM_TOOL_PROMPT_FILE` 与 `custom_tool_prompt.txt`
+不参与本次重命名。`ChatSettings` 字段为 `prefix_prompt_file` 与
+`tool_retry_prefix_prompt_file`。
+
+### 9.2 迁移脚本
+
+`scripts/migrate_config.py` 在本机离线运行：
+
+```bash
+python scripts/migrate_config.py --source /path/to/old --output /path/to/new
+```
+
+- `--source`：旧仓库目录。脚本只读取 `.env`、`src/chat/chat_env.py` 与
+  `src/summary/summary_env.py`；Python 配置用 AST 静态解析，不执行旧代码。
+- `--output`：新目录，必须不存在。脚本不覆盖旧配置，不修改数据库，
+  不连接任何服务。
+- 旧 `CUSTOM_PROMPT_1` 写入 `config/chat_prefix_prompt.txt`，旧
+  `CUSTOM_PROMPT_2` 写入 `config/chat_tool_retry_prefix_prompt.txt`。
+- 新版缺失的配置项按 `load_config` 的实际默认值补全，并在
+  `migration-report.md` 中列出；报告不包含凭据与提示词正文。
+- 目标仓库的配置键集合与脚本映射不一致时，脚本直接拒绝运行。
 
 ## 10. 安全约束
 

@@ -78,8 +78,8 @@
 5.  **配置提示词文件**
     - `config/` 下的提示词文件不进入仓库，需要从 `config/examples/` 复制。
     - Chat 启用时至少需要 `config/chat_prompt.txt`。
-    - `TOOL_CALL_MODE=custom` 时还需要 `config/chat_custom_1.txt`、
-      `config/chat_custom_2.txt` 与 `config/custom_tool_prompt.txt`。
+    - `TOOL_CALL_MODE=custom` 时还需要 `config/chat_prefix_prompt.txt`、
+      `config/chat_tool_retry_prefix_prompt.txt` 与 `config/custom_tool_prompt.txt`。
     - Summary 启用时需要 `config/summary_prompt.txt`。
     - MCP 启用时需要 `config/mcp.json`。
 
@@ -91,19 +91,27 @@
     cp config/examples/runtime.env.example config/runtime.env
 
     # 仅 TOOL_CALL_MODE=custom 时需要
-    cp config/examples/chat_custom_1.txt.example config/chat_custom_1.txt
-    cp config/examples/chat_custom_2.txt.example config/chat_custom_2.txt
+    cp config/examples/chat_prefix_prompt.txt.example config/chat_prefix_prompt.txt
+    cp config/examples/chat_tool_retry_prefix_prompt.txt.example config/chat_tool_retry_prefix_prompt.txt
     cp config/examples/custom_tool_prompt.txt.example config/custom_tool_prompt.txt
     ```
 
     `chat_prompt.txt` 与 `summary_prompt.txt` 作为 system 消息发送；
-    `chat_custom_1.txt` 与 `chat_custom_2.txt` 作为 Assistant Prefill；
-    `custom_tool_prompt.txt` 追加到 system 的工具说明。
+    `chat_prefix_prompt.txt` 是 Assistant Prefix Prompt，用于首次请求与
+    工具结果之后；`chat_tool_retry_prefix_prompt.txt` 是 Tool Retry Prefix
+    Prompt，仅在工具调用解析失败后使用；`custom_tool_prompt.txt` 追加到
+    system 的工具说明。
     这些文件都会整段进入模型上下文，不能写入 `#` 注释行。
     `runtime.env.example` 中的权限覆盖项默认注释，复制后不会清空
     `.env` 中已有的管理员与频道白名单。
     各文件的作用、使用时机与模式对应关系见
     [配置与提示词文件](docs/configuration.md)。
+
+    从旧版配置升级时，先运行
+    `python scripts/migrate_config.py --source <旧仓库> --output <新目录>`，
+    再按生成的迁移报告核对配置。旧版 `CUSTOM_PROMPT_1` 迁移为
+    `config/chat_prefix_prompt.txt`，旧版 `CUSTOM_PROMPT_2` 迁移为
+    `config/chat_tool_retry_prefix_prompt.txt`。
 
 ### 运行机器人
 

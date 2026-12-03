@@ -21,8 +21,9 @@ def load_chat_prompts(
 ) -> tuple[str, str, str]:
     """按实际工具模式读取提示词。
 
-    Native 与 Disabled 模式不使用 Custom Prompt；缺少对应文件不能成为
-    这两类合法配置的初始化依赖。
+    Native 与 Disabled 模式不使用两个 Prefix Prompt；缺少对应文件不能成为
+    这两类合法配置的初始化依赖。Custom 模式下第二个返回值是 Assistant
+    Prefix Prompt，第三个返回值是 Tool Retry Prefix Prompt。
     """
 
     system_prompt = read_text(chat.prompt_file)
@@ -30,8 +31,8 @@ def load_chat_prompts(
         return system_prompt, "", ""
     return (
         system_prompt,
-        read_text(chat.custom_prompt_1_file),
-        read_text(chat.custom_prompt_2_file),
+        read_text(chat.prefix_prompt_file),
+        read_text(chat.tool_retry_prefix_prompt_file),
     )
 
 
@@ -78,8 +79,8 @@ class LLM_Chat(commands.Cog):
         self.agent = AgentService(self.llm, self.tools, cfg.agent)
         (
             self.system_prompt,
-            self.custom_prompt_1,
-            self.custom_prompt_2,
+            self.prefix_prompt,
+            self.tool_retry_prefix_prompt,
         ) = load_chat_prompts(cfg.chat, cfg.llm.tool_call_mode)
         self.log = logging.getLogger("LLM_Chat")
 
@@ -90,8 +91,8 @@ class LLM_Chat(commands.Cog):
         self.agent.settings = config.agent
         (
             self.system_prompt,
-            self.custom_prompt_1,
-            self.custom_prompt_2,
+            self.prefix_prompt,
+            self.tool_retry_prefix_prompt,
         ) = load_chat_prompts(config.chat, config.llm.tool_call_mode)
 
     async def close(self):
@@ -255,15 +256,15 @@ class LLM_Chat(commands.Cog):
                     messages.append(
                         Message(
                             role=Role.ASSISTANT,
-                            parts=(TextPart(self.custom_prompt_1),),
+                            parts=(TextPart(self.prefix_prompt),),
                         )
                     )
                 request = AgentRequest(
                     messages=tuple(messages),
                     system=system,
                     tool_mode=mode,
-                    custom_prompt_1=self.custom_prompt_1,
-                    custom_prompt_2=self.custom_prompt_2,
+                    prefix_prompt=self.prefix_prompt,
+                    tool_retry_prefix_prompt=self.tool_retry_prefix_prompt,
                     max_rounds=cfg.chat.max_tool_rounds,
                     max_calls=cfg.agent.max_tool_calls,
                     stop_sequences=(
