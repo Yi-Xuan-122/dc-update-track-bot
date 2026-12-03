@@ -618,3 +618,189 @@ def test_usage_added_keeps_unknown_fields() -> None:
     total = first.added(second)
     assert total.input_tokens == 3
     assert total.output_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_custom_mode_applies_total_image_budget() -> None:
+    class ImageTools(FakeTools):
+        async def execute(self, call, context, snapshot) -> ToolResultRecord:
+            self.executed.append(call.name)
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=ToolStatus.SUCCESS,
+                content="ok",
+                images=(
+                    ImagePart(data=b"x" * 700, mime_type="image/png"),
+                    ImagePart(data=b"y" * 700, mime_type="image/png"),
+                ),
+            )
+
+    class ImageLLM(FakeLLM):
+        media = SimpleNamespace(settings=SimpleNamespace(max_agent_bytes=1000))
+
+    service = AgentService(
+        ImageLLM(
+            [
+                LLMResponse(
+                    text='<custom_tool_call>name="echo", "text"="hi"</custom_tool_call>',
+                    tool_calls=(),
+                    finish_reason=FinishReason.COMPLETED,
+                    usage=Usage(),
+                    assistant=Message(role=Role.ASSISTANT, parts=()),
+                ),
+                text_response(),
+            ]
+        ),
+        ImageTools(),  # type: ignore[arg-type]
+        AgentSettings(max_tool_rounds=4),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="custom",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+    assert len(result.tool_results[0].images) == 1
+    assert "agent_budget" in result.tool_results[0].content
+
+
+@pytest.mark.asyncio
+async def test_initial_context_images_consume_agent_budget() -> None:
+    class ImageTools(FakeTools):
+        async def execute(self, call, context, snapshot) -> ToolResultRecord:
+            self.executed.append(call.name)
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=ToolStatus.SUCCESS,
+                content="ok",
+                images=(ImagePart(data=b"x" * 700, mime_type="image/png"),),
+            )
+
+    class ImageLLM(FakeLLM):
+        media = SimpleNamespace(settings=SimpleNamespace(max_agent_bytes=1000))
+
+    service = AgentService(
+        ImageLLM([tool_response(), text_response()]),
+        ImageTools(),  # type: ignore[arg-type]
+        AgentSettings(max_tool_rounds=4),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(
+                Message(
+                    role=Role.USER,
+                    parts=(
+                        TextPart("go"),
+                        ImagePart(data=b"h" * 700, mime_type="image/png"),
+                    ),
+                ),
+            ),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED
+    assert result.tool_results[0].images == ()
+    assert "agent_budget" in result.tool_results[0].content
+
+
+@pytest.mark.asyncio
+async def test_agent_cancellation_propagates_and_is_counted() -> None:
+    class BlockingLLM:
+        async def complete(self, request: Any, *, attempts: int | None = None):
+            await asyncio.Event().wait()
+
+    service = AgentService(
+        BlockingLLM(),  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(),
+    )
+    task = asyncio.create_task(
+        service.run(
+            AgentRequest(
+                messages=(Message(role=Role.USER, parts=(TextPart("go"),)),)
+            ),
+            context(),
+        )
+    )
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert service.cancelled == 1
+
+
+def test_result_rejects_invalid_transition() -> None:
+    service = AgentService(
+        FakeLLM([]),  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(),
+    )
+    with pytest.raises(AgentError) as exc_info:
+        service._result(
+            AgentState.PREPARING,
+            AgentState.COMPLETED,
+            usage=Usage(),
+            rounds=0,
+            calls=0,
+            records=[],
+        )
+    assert exc_info.value.code == "invalid_agent_state"
+
+
+@pytest.mark.asyncio
+async def test_custom_mode_enters_tool_execution_before_handler(
+    monkeypatch,
+) -> None:
+    import src.agent.service as agent_service
+
+    transitions: list[tuple[AgentState, AgentState]] = []
+    original = agent_service._advance
+
+    def recording(current: AgentState, target: AgentState) -> AgentState:
+        transitions.append((current, target))
+        return original(current, target)
+
+    monkeypatch.setattr(agent_service, "_advance", recording)
+
+    class RecordingTools(FakeTools):
+        async def execute(self, call, context, snapshot) -> ToolResultRecord:
+            assert transitions[-1] == (
+                AgentState.TOOL_VALIDATION,
+                AgentState.TOOL_EXECUTION,
+            )
+            return ToolResultRecord(
+                call_id=call.id,
+                name=call.name,
+                status=ToolStatus.SUCCESS,
+                content="ok",
+            )
+
+    service = AgentService(
+        FakeLLM(
+            [
+                LLMResponse(
+                    text='<custom_tool_call>name="echo", "text"="hi"</custom_tool_call>',
+                    tool_calls=(),
+                    finish_reason=FinishReason.COMPLETED,
+                    usage=Usage(),
+                    assistant=Message(role=Role.ASSISTANT, parts=()),
+                ),
+                text_response(),
+            ]
+        ),
+        RecordingTools(),  # type: ignore[arg-type]
+        AgentSettings(max_tool_rounds=4),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="custom",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.COMPLETED

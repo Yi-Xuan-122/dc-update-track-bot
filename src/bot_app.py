@@ -84,6 +84,7 @@ class MyBot(commands.Bot):
         self._closing = False
         self._ready_logged = False
         self._retiring: set[asyncio.Task[None]] = set()
+        self._rollbacks: set[asyncio.Task[Any]] = set()
         self._reload_lock = asyncio.Lock()
         self.health.register("database")
         self.health.register("thread_notifier")
@@ -176,21 +177,13 @@ class MyBot(commands.Bot):
             await result
         return True
 
-    async def _detach_cog(self, cog_name: str) -> Any:
-        current = self.get_cog(cog_name)
-        if current is None:
-            return None
-        result = self.remove_cog(cog_name)
-        if inspect.isawaitable(result):
-            await result
-        return current
-
     def _track_task(self, task: asyncio.Task[Any]) -> None:
         self._retiring.add(task)
         task.add_done_callback(self._discard_task)
 
     def _discard_task(self, task: asyncio.Task[Any]) -> None:
         self._retiring.discard(task)
+        self._rollbacks.discard(task)
         if task.cancelled():
             return
         error = task.exception()
@@ -201,6 +194,13 @@ class MyBot(commands.Bot):
                 extra={"event": "retire_task_failed"},
                 exc_info=error,
             )
+
+    def _track_rollback(self, task: asyncio.Task[Any]) -> None:
+        self._rollbacks.add(task)
+        self._track_task(task)
+
+    def _has_pending_rollback(self) -> bool:
+        return any(not task.done() for task in self._rollbacks)
 
     def _schedule_retire(self, cog: Any, tools: ToolRuntime | None) -> None:
         if cog is None and tools is None:
@@ -314,23 +314,32 @@ class MyBot(commands.Bot):
         new_chat, new_summary, old_tools, target_tools = await self._prepare_l2(
             prepared
         )
-        old_chat: Any = None
-        old_summary: Any = None
-        installed: list[str] = []
+        # 在异步摘除前保存旧实例；remove_cog 可能在返回前已经生效。
+        old_chat = self.get_cog("LLM_Chat")
+        old_summary = self.get_cog("summarizerCog")
+        attempted: list[str] = []
         tools_switched = False
         try:
-            old_chat = await self._detach_cog("LLM_Chat")
-            old_summary = await self._detach_cog("summarizerCog")
+            if old_chat is not None:
+                result = self.remove_cog("LLM_Chat")
+                if inspect.isawaitable(result):
+                    await result
+            if old_summary is not None:
+                result = self.remove_cog("summarizerCog")
+                if inspect.isawaitable(result):
+                    await result
             if new_summary is not None:
+                # 先记录安装意图；add_cog 可能在注册表已变化后才被
+                # 取消，回滚以注册表中的实际实例为准。
+                attempted.append("summarizerCog")
                 result = self.add_cog(new_summary)
                 if inspect.isawaitable(result):
                     await result
-                installed.append("summarizerCog")
             if new_chat is not None:
+                attempted.append("LLM_Chat")
                 result = self.add_cog(new_chat)
                 if inspect.isawaitable(result):
                     await result
-                installed.append("LLM_Chat")
             if target_tools is not old_tools:
                 old_tools.release_discord_tool()
                 target_tools.claim_discord_tool()
@@ -353,14 +362,14 @@ class MyBot(commands.Bot):
                     old_summary=old_summary,
                     new_chat=new_chat,
                     new_summary=new_summary,
-                    installed=tuple(installed),
+                    attempted_install=tuple(attempted),
                 )
             )
             try:
                 await asyncio.shield(rollback)
             except asyncio.CancelledError:
                 # 回滚任务继续在后台完成，当前取消继续传播。
-                self._track_task(rollback)
+                self._track_rollback(rollback)
                 raise
             except Exception:
                 log.exception(
@@ -385,7 +394,7 @@ class MyBot(commands.Bot):
         old_summary: Any,
         new_chat: Any,
         new_summary: Any,
-        installed: tuple[str, ...],
+        attempted_install: tuple[str, ...],
     ) -> None:
         """只回滚已经实际完成的状态变更，候选资源只关闭一次。"""
 
@@ -401,8 +410,9 @@ class MyBot(commands.Bot):
                 "L2 配置回滚失败",
                 extra={"event": "config_l2_rollback_failed"},
             )
+        # 安装可能已在 add_cog 返回前生效；以注册表中的实例身份为准。
         for name, cog in (("LLM_Chat", new_chat), ("summarizerCog", new_summary)):
-            if name not in installed:
+            if name not in attempted_install:
                 continue
             if self.get_cog(name) is not cog:
                 continue
@@ -427,12 +437,24 @@ class MyBot(commands.Bot):
                     "L2 旧 Cog 恢复失败",
                     extra={"event": "config_l2_restore_failed", "cog": name},
                 )
-        candidates: list[Any] = [new_chat, new_summary]
+        closable: list[Any] = []
+        for name, cog in (("LLM_Chat", new_chat), ("summarizerCog", new_summary)):
+            if cog is None:
+                continue
+            if self.get_cog(name) is cog:
+                # 回滚未能移除仍挂载的新 Cog；关闭它会破坏当前入口。
+                log.error(
+                    "L2 新 Cog 仍处于挂载状态，跳过关闭",
+                    extra={
+                        "event": "config_l2_candidate_still_mounted",
+                        "cog": name,
+                    },
+                )
+                continue
+            closable.append(cog)
         if target_tools is not old_tools:
-            candidates.append(target_tools)
-        await self._close_candidates(
-            [item for item in candidates if item is not None]
-        )
+            closable.append(target_tools)
+        await self._close_candidates(closable)
         self._refresh_mcp_health()
 
     async def sync_llm_related_cogs(self, force_reload: bool = False) -> None:
@@ -474,6 +496,8 @@ class MyBot(commands.Bot):
         """
 
         async with self._reload_lock:
+            if self._has_pending_rollback():
+                raise ConfigError("上一次配置回滚尚未完成，拒绝新的配置切换")
             return await self._reload_runtime_settings_locked()
 
     async def _reload_runtime_settings_locked(self) -> dict[str, Any]:

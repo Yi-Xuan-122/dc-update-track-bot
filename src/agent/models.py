@@ -54,6 +54,8 @@ TRANSITIONS: dict[AgentState, frozenset[AgentState]] = {
             AgentState.TOOL_VALIDATION,
             AgentState.RESPONDING,
             AgentState.FAILED,
+            AgentState.CANCELLED,
+            AgentState.TIMEOUT,
             AgentState.LIMIT_REACHED,
         }
     ),
@@ -63,6 +65,8 @@ TRANSITIONS: dict[AgentState, frozenset[AgentState]] = {
             AgentState.TOOL_RESULT,
             AgentState.REQUESTING,
             AgentState.FAILED,
+            AgentState.CANCELLED,
+            AgentState.TIMEOUT,
         }
     ),
     AgentState.TOOL_EXECUTION: frozenset(
@@ -74,7 +78,13 @@ TRANSITIONS: dict[AgentState, frozenset[AgentState]] = {
         }
     ),
     AgentState.TOOL_RESULT: frozenset(
-        {AgentState.REQUESTING, AgentState.FAILED, AgentState.LIMIT_REACHED}
+        {
+            AgentState.REQUESTING,
+            AgentState.FAILED,
+            AgentState.CANCELLED,
+            AgentState.TIMEOUT,
+            AgentState.LIMIT_REACHED,
+        }
     ),
     AgentState.RESPONDING: frozenset(
         {AgentState.COMPLETED, AgentState.FAILED}

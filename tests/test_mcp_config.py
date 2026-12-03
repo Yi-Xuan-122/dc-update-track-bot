@@ -13,7 +13,13 @@ from src.mcp.config import (
     MCPServerConfig,
     load_mcp_config,
 )
-from src.mcp.manager import MCPManager, MCPServerRuntime, MCPServerState, _version
+from src.mcp.manager import (
+    MCPManager,
+    MCPServerRuntime,
+    MCPServerState,
+    MCPToolSpec,
+    _version,
+)
 from src.tools.models import Authority, Effect, ToolPolicy
 
 
@@ -207,3 +213,55 @@ def test_tool_version_is_stable_without_definition_change() -> None:
         effect=Effect.WRITE,
     )
     assert _version(tool, changed) != first
+
+
+@pytest.mark.asyncio
+async def test_mcp_rechecks_identity_after_authorization() -> None:
+    class FakeSession:
+        async def call_tool(self, *args, **kwargs):
+            raise AssertionError("不应发送请求")
+
+    config = MCPServerConfig(
+        server_id="s",
+        enabled=True,
+        transport="stdio",
+        command="python",
+        allowed_tools=frozenset({"x"}),
+    )
+    spec = MCPToolSpec(
+        name="x",
+        description="x",
+        input_schema={},
+        policy=ToolPolicy(effect=Effect.READ_ONLY),
+        version="v1",
+    )
+    runtime = MCPServerRuntime(
+        config=config,
+        state=MCPServerState.READY,
+        session=FakeSession(),  # type: ignore[arg-type]
+        tools=(spec,),
+    )
+    manager = MCPManager(MCPSettings())
+    manager._runtimes["s"] = runtime
+
+    async def authorize_state() -> bool:
+        runtime.state = MCPServerState.DISCONNECTED
+        return True
+
+    with pytest.raises(MCPClientError) as state_error:
+        await manager.call(
+            "s", "x", {}, expected_version="v1", authorize=authorize_state
+        )
+    assert state_error.value.retryable is True
+
+    runtime.state = MCPServerState.READY
+
+    async def authorize_version() -> bool:
+        runtime.tools = ()
+        return True
+
+    with pytest.raises(MCPClientError) as version_error:
+        await manager.call(
+            "s", "x", {}, expected_version="v1", authorize=authorize_version
+        )
+    assert version_error.value.permanent is True

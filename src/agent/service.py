@@ -20,6 +20,7 @@ from src.config import AgentSettings
 from src.llm.service import LLMService
 from src.llm.types import (
     FinishReason,
+    ImagePart,
     LLMError,
     LLMRequest,
     LLMResponse,
@@ -28,6 +29,7 @@ from src.llm.types import (
     TextPart,
     ToolDeclaration,
     ToolCall,
+    ToolResultPart,
     Usage,
     tool_result_message,
 )
@@ -57,6 +59,7 @@ class AgentService:
         self._users: dict[int, int] = {}
         self._lock = asyncio.Lock()
         self._active = 0
+        self.cancelled = 0
         self._idle = asyncio.Event()
         self._idle.set()
 
@@ -71,6 +74,15 @@ class AgentService:
             await self._acquire(context.user_id, deadline)
             acquired = True
             return await self._run_inner(request, context, deadline)
+        except asyncio.CancelledError:
+            # 取消必须继续传播；只记录终止观测，不返回伪造的结果。
+            self.cancelled += 1
+            log.info(
+                "Agent 被取消 agent=%s",
+                context.agent_id,
+                extra={"event": "agent_cancelled"},
+            )
+            raise
         finally:
             if acquired:
                 await self._release(context.user_id)
@@ -163,6 +175,8 @@ class AgentService:
             for item in definitions
         )
         messages = list(request.messages)
+        # 初始上下文中的图片同样占用单 Agent 预算。
+        image_base_bytes = _initial_image_bytes(request.messages)
         usage = Usage()
         usage_started = False
         records: list[ToolResultRecord] = []
@@ -177,11 +191,13 @@ class AgentService:
         for round_index in range(1, max_rounds + 1):
             rounds = round_index
             if time.monotonic() >= deadline:
-                return AgentResult(
-                    state=AgentState.TIMEOUT,
+                return self._result(
+                    state,
+                    AgentState.TIMEOUT,
                     usage=usage,
                     rounds=rounds,
-                    tool_calls=calls,
+                    calls=calls,
+                    records=records,
                     error_code="agent_timeout",
                 )
             llm_request = LLMRequest(
@@ -196,22 +212,29 @@ class AgentService:
             except asyncio.CancelledError:
                 raise
             except AgentError as exc:
-                return AgentResult(
-                    state=AgentState.TIMEOUT
+                target = (
+                    AgentState.TIMEOUT
                     if exc.code == "agent_timeout"
-                    else AgentState.FAILED,
+                    else AgentState.FAILED
+                )
+                return self._result(
+                    state,
+                    target,
                     usage=usage,
                     rounds=rounds,
-                    tool_calls=calls,
+                    calls=calls,
+                    records=records,
                     error_code=exc.code,
                     message=exc.message,
                 )
             except LLMError as exc:
-                return AgentResult(
-                    state=AgentState.FAILED,
+                return self._result(
+                    state,
+                    AgentState.FAILED,
                     usage=usage,
                     rounds=rounds,
-                    tool_calls=calls,
+                    calls=calls,
+                    records=records,
                     error_code=exc.category,
                     message=exc.message,
                 )
@@ -230,40 +253,52 @@ class AgentService:
                 FinishReason.MAX_TOKENS,
                 FinishReason.UNKNOWN,
             }:
-                return AgentResult(
-                    state=AgentState.FAILED,
-                    text=response.text,
+                return self._result(
+                    state,
+                    AgentState.FAILED,
                     usage=usage,
-                    finish_reason=response.finish_reason,
                     rounds=rounds,
-                    tool_calls=calls,
-                    tool_results=tuple(records),
+                    calls=calls,
+                    records=records,
+                    text=response.text,
+                    finish_reason=response.finish_reason,
                     error_code="blocked_or_truncated",
                 )
             if response.tool_calls and response.finish_reason not in {
                 FinishReason.TOOL_CALLS,
                 FinishReason.COMPLETED,
             }:
-                return AgentResult(
-                    state=AgentState.FAILED,
-                    text=response.text,
+                return self._result(
+                    state,
+                    AgentState.FAILED,
                     usage=usage,
-                    finish_reason=response.finish_reason,
                     rounds=rounds,
-                    tool_calls=calls,
-                    tool_results=tuple(records),
+                    calls=calls,
+                    records=records,
+                    text=response.text,
+                    finish_reason=response.finish_reason,
                     error_code="invalid_tool_response",
                 )
 
             if response.tool_calls:
                 if time.monotonic() >= deadline:
-                    return _deadline_result(usage, rounds, calls, records)
-                if mode != "native":
-                    return AgentResult(
-                        state=AgentState.FAILED,
+                    return self._result(
+                        state,
+                        AgentState.TIMEOUT,
                         usage=usage,
                         rounds=rounds,
-                        tool_calls=calls,
+                        calls=calls,
+                        records=records,
+                        error_code="agent_timeout",
+                    )
+                if mode != "native":
+                    return self._result(
+                        state,
+                        AgentState.FAILED,
+                        usage=usage,
+                        rounds=rounds,
+                        calls=calls,
+                        records=records,
                         error_code="unexpected_native_tool_call",
                     )
                 messages.append(response.assistant)
@@ -285,6 +320,8 @@ class AgentService:
                         context,
                         snapshot,
                         deadline,
+                        existing=records,
+                        base_bytes=image_base_bytes,
                     )
                     for (index, _), record in zip(pending, executed):
                         batch[index] = record
@@ -292,7 +329,6 @@ class AgentService:
                     for index, call in pending[len(executed) :]:
                         batch[index] = _not_started_record(call)
                 completed = [record for record in batch if record is not None]
-                completed = self._admit_batch_images(records, completed)
                 records.extend(completed)
                 state = _advance(state, AgentState.TOOL_RESULT)
                 messages.append(
@@ -301,7 +337,15 @@ class AgentService:
                     )
                 )
                 if time.monotonic() >= deadline:
-                    return _deadline_result(usage, rounds, calls, records)
+                    return self._result(
+                        state,
+                        AgentState.TIMEOUT,
+                        usage=usage,
+                        rounds=rounds,
+                        calls=calls,
+                        records=records,
+                        error_code="agent_timeout",
+                    )
                 state = _advance(state, AgentState.REQUESTING)
                 continue
 
@@ -317,12 +361,13 @@ class AgentService:
                     if parsed.error:
                         calls += 1
                         if calls > max_calls:
-                            return AgentResult(
-                                state=AgentState.LIMIT_REACHED,
+                            return self._result(
+                                state,
+                                AgentState.LIMIT_REACHED,
                                 usage=usage,
                                 rounds=rounds,
-                                tool_calls=calls,
-                                tool_results=tuple(records),
+                                calls=calls,
+                                records=records,
                                 error_code="agent_call_limit",
                             )
                         messages.append(
@@ -345,16 +390,28 @@ class AgentService:
                     assert parsed.call is not None
                     state = _advance(state, AgentState.TOOL_VALIDATION)
                     calls += 1
+                    # 与 Native 模式一致：进入实际执行前进入 TOOL_EXECUTION。
+                    state = _advance(state, AgentState.TOOL_EXECUTION)
                     if calls > max_calls:
                         record = _limit_record(parsed.call)
                     else:
                         record = await self._execute_tool(
                             parsed.call, context, snapshot, deadline
                         )
-                    state = _advance(state, AgentState.TOOL_EXECUTION)
+                    record = self._admit_batch_images(
+                        records, [record], image_base_bytes
+                    )[0]
                     records.append(record)
                     if time.monotonic() >= deadline:
-                        return _deadline_result(usage, rounds, calls, records)
+                        return self._result(
+                            state,
+                            AgentState.TIMEOUT,
+                            usage=usage,
+                            rounds=rounds,
+                            calls=calls,
+                            records=records,
+                            error_code="agent_timeout",
+                        )
                     messages.append(
                         Message(
                             role=Role.USER,
@@ -386,36 +443,67 @@ class AgentService:
                 continue
 
             if response.finish_reason is FinishReason.TOOL_CALLS:
-                return AgentResult(
-                    state=AgentState.FAILED,
+                return self._result(
+                    state,
+                    AgentState.FAILED,
                     usage=usage,
-                    finish_reason=response.finish_reason,
                     rounds=rounds,
-                    tool_calls=calls,
-                    tool_results=tuple(records),
+                    calls=calls,
+                    records=records,
+                    finish_reason=response.finish_reason,
                     error_code="tool_calls_missing",
                 )
 
             text = response.text
             state = _advance(state, AgentState.RESPONDING)
-            state = _advance(state, AgentState.COMPLETED)
-            return AgentResult(
-                state=state,
-                text=text,
+            return self._result(
+                state,
+                AgentState.COMPLETED,
                 usage=usage,
-                finish_reason=response.finish_reason,
                 rounds=rounds,
-                tool_calls=calls,
-                tool_results=tuple(records),
+                calls=calls,
+                records=records,
+                text=text,
+                finish_reason=response.finish_reason,
             )
 
-        return AgentResult(
-            state=AgentState.LIMIT_REACHED,
+        return self._result(
+            state,
+            AgentState.LIMIT_REACHED,
             usage=usage,
+            rounds=rounds,
+            calls=calls,
+            records=records,
+            error_code="agent_round_limit",
+        )
+
+    def _result(
+        self,
+        current: AgentState,
+        target: AgentState,
+        *,
+        usage: Usage,
+        rounds: int,
+        calls: int,
+        records: list[ToolResultRecord],
+        text: str = "",
+        finish_reason: FinishReason = FinishReason.UNKNOWN,
+        error_code: str | None = None,
+        message: str = "",
+    ) -> AgentResult:
+        """统一终止入口：先验证状态转移，再构造结果。"""
+
+        state = _advance(current, target)
+        return AgentResult(
+            state=state,
+            text=text,
+            usage=usage,
+            finish_reason=finish_reason,
             rounds=rounds,
             tool_calls=calls,
             tool_results=tuple(records),
-            error_code="agent_round_limit",
+            error_code=error_code,
+            message=message,
         )
 
     async def _execute_tool(self, call: ToolCall, context: ToolContext, snapshot: ToolSnapshot, deadline: float) -> ToolResultRecord:
@@ -445,13 +533,14 @@ class AgentService:
         self,
         existing: list[ToolResultRecord],
         batch: list[ToolResultRecord],
+        base_bytes: int = 0,
     ) -> list[ToolResultRecord]:
         """在结果进入 Agent 前检查单 Agent 累计图片预算。"""
 
         media = getattr(self.llm, "media", None)
         settings = getattr(media, "settings", None)
         limit = int(getattr(settings, "max_agent_bytes", 32 * 1024 * 1024))
-        used = sum(_image_bytes(record) for record in existing)
+        used = base_bytes + sum(_image_bytes(record) for record in existing)
         admitted: list[ToolResultRecord] = []
         for record in batch:
             kept: list[Any] = []
@@ -488,6 +577,9 @@ class AgentService:
         context: ToolContext,
         snapshot: ToolSnapshot,
         deadline: float,
+        *,
+        existing: list[ToolResultRecord],
+        base_bytes: int,
     ) -> list[ToolResultRecord]:
         # 默认严格串行；只有全部调用都是明确并发安全的只读工具时才并发。
         can_parallel = getattr(self.tools, "can_parallel", lambda _name: False)
@@ -498,10 +590,17 @@ class AgentService:
         )
         if not parallel:
             results: list[ToolResultRecord] = []
+            admitted = list(existing)
             for call in calls:
-                results.append(
-                    await self._execute_tool(call, context, snapshot, deadline)
+                record = await self._execute_tool(
+                    call, context, snapshot, deadline
                 )
+                # 串行路径在取得每个结果后立即完成图片准入。
+                record = self._admit_batch_images(
+                    admitted, [record], base_bytes
+                )[0]
+                admitted.append(record)
+                results.append(record)
                 if time.monotonic() >= deadline:
                     # 保留已完成的记录；未执行的调用由调用方填充超时结果。
                     break
@@ -516,7 +615,9 @@ class AgentService:
                     call, context, snapshot, deadline
                 )
 
-        return list(await asyncio.gather(*(one(call) for call in calls)))
+        results = list(await asyncio.gather(*(one(call) for call in calls)))
+        # 并发批次无法在 gather 返回前逐条准入；统一在结果集合形成时检查。
+        return self._admit_batch_images(existing, results, base_bytes)
 
     async def _complete(
         self,
@@ -561,20 +662,19 @@ class AgentService:
                 await asyncio.sleep(delay)
 
 
-def _deadline_result(
-    usage: Usage,
-    rounds: int,
-    calls: int,
-    records: list[ToolResultRecord],
-) -> AgentResult:
-    return AgentResult(
-        state=AgentState.TIMEOUT,
-        usage=usage,
-        rounds=rounds,
-        tool_calls=calls,
-        tool_results=tuple(records),
-        error_code="agent_timeout",
-    )
+def _initial_image_bytes(messages: tuple[Message, ...]) -> int:
+    """统计初始上下文中已知大小的图片字节。"""
+
+    total = 0
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, ImagePart):
+                total += len(part.data or b"")
+            elif isinstance(part, ToolResultPart):
+                total += sum(
+                    len(image.data or b"") for image in part.result.images
+                )
+    return total
 
 
 @dataclass

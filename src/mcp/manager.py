@@ -236,21 +236,7 @@ class MCPManager:
         async with runtime.semaphore:
             # 等待 Server 并发配额期间可能发生重连、工具发现更新或
             # 状态变化；获得执行权后必须重新确认当前会话与工具身份。
-            if runtime.state is not MCPServerState.READY:
-                raise MCPClientError("MCP Server 不可用", retryable=True)
-            if expected_version is not None:
-                current = next(
-                    (
-                        spec
-                        for spec in runtime.tools
-                        if spec.name == tool_name
-                    ),
-                    None,
-                )
-                if current is None or current.version != expected_version:
-                    raise MCPClientError(
-                        "MCP 工具定义已变化", permanent=True
-                    )
+            session = _ready_session(runtime, tool_name, expected_version)
             # 调用者授权必须在获得该 Server 执行配额后复核；等待配额
             # 期间权限可能被撤销，进入 Manager 之前的检查不再充分。
             if authorize is not None:
@@ -261,9 +247,11 @@ class MCPManager:
                     raise MCPClientError(
                         "调用者权限已失效", permanent=True, denied=True
                     )
-            session = runtime.session
-            if session is None:
-                raise MCPClientError("MCP 会话不可用", retryable=True)
+                # 授权复核可能等待 Discord API。返回后重新检查 READY、
+                # 工具版本与 Session，避免旧快照被分发到新连接代际。
+                session = _ready_session(
+                    runtime, tool_name, expected_version
+                )
             # 从这里开始请求可能已经离开进程，副作用结果不再可确定。
             if on_dispatch is not None:
                 on_dispatch()
@@ -324,6 +312,28 @@ class MCPManager:
                 return all(state is MCPServerState.READY for state in states)
             await asyncio.sleep(0.05)
         return False
+
+
+def _ready_session(
+    runtime: MCPServerRuntime,
+    tool_name: str,
+    expected_version: str | None,
+) -> MCPSession:
+    """同步确认 Server 状态、工具版本与当前会话一致。"""
+
+    if runtime.state is not MCPServerState.READY:
+        raise MCPClientError("MCP Server 不可用", retryable=True)
+    if expected_version is not None:
+        current = next(
+            (spec for spec in runtime.tools if spec.name == tool_name),
+            None,
+        )
+        if current is None or current.version != expected_version:
+            raise MCPClientError("MCP 工具定义已变化", permanent=True)
+    session = runtime.session
+    if session is None:
+        raise MCPClientError("MCP 会话不可用", retryable=True)
+    return session
 
 
 def _policy(config: MCPServerConfig, tool_name: str) -> ToolPolicy:
