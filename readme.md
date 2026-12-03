@@ -87,6 +87,7 @@
     mkdir -p config
     cp config/examples/chat_prompt.txt.example config/chat_prompt.txt
     cp config/examples/summary_prompt.txt.example config/summary_prompt.txt
+    cp config/examples/mcp.json.example config/mcp.json
     cp config/examples/runtime.env.example config/runtime.env
 
     # 仅 TOOL_CALL_MODE=custom 时需要
@@ -95,7 +96,12 @@
     cp config/examples/custom_tool_prompt.txt.example config/custom_tool_prompt.txt
     ```
 
-    提示词文件会整段作为 system 消息发送，不能写入 `#` 注释行。
+    `chat_prompt.txt` 与 `summary_prompt.txt` 作为 system 消息发送；
+    `chat_custom_1.txt` 与 `chat_custom_2.txt` 作为 Assistant Prefill；
+    `custom_tool_prompt.txt` 追加到 system 的工具说明。
+    这些文件都会整段进入模型上下文，不能写入 `#` 注释行。
+    `runtime.env.example` 中的权限覆盖项默认注释，复制后不会清空
+    `.env` 中已有的管理员与频道白名单。
     各文件的作用、使用时机与模式对应关系见
     [配置与提示词文件](docs/configuration.md)。
 

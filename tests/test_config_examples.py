@@ -9,10 +9,12 @@ import shutil
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
 
 from src.chat.chat_src import load_chat_prompts
 from src.config import MCPSettings, load_config
 from src.core.errors import ConfigError
+from src.llm.types import parse_scalar_mapping
 from src.mcp.config import load_mcp_config
 from src.tools.custom_parser import parse_custom_tool
 
@@ -168,3 +170,74 @@ def test_runtime_env_example_contains_only_reloadable_keys() -> None:
     )
     assert config.logging.level == "INFO"
     assert config.origin_map()["LOG_LEVEL"] == "runtime"
+
+
+def test_default_runtime_env_example_does_not_clear_permissions() -> None:
+    env = dict(BASE_ENV)
+    env.update(
+        {
+            "ADMIN_IDS": "1,2",
+            "ALLOWED_CHANNELS": "10,20",
+            "LLM_ALLOW_CHANNELS": "30",
+        }
+    )
+    config = load_config(
+        env=env,
+        runtime_file=str(EXAMPLES / "runtime.env.example"),
+        require_secrets=False,
+    )
+    assert config.bot.admin_ids == frozenset({1, 2})
+    assert config.bot.allowed_channels == frozenset({10, 20})
+    assert config.llm.allow_channels == frozenset({30})
+
+
+def _env_example() -> dict[str, str]:
+    values = dotenv_values(ROOT / ".env.example", encoding="utf-8")
+    env = {key: value for key, value in values.items() if value is not None}
+    env.update(
+        {
+            "DISCORD_TOKEN": "offline-token",
+            "TARGET_GUILD_ID": "100",
+            "ADMIN_IDS": "1",
+            "ALLOWED_CHANNELS": "10",
+            "LLM_ALLOW_CHANNELS": "10",
+            "MYSQL_USER": "bot",
+            "MYSQL_PASSWORD": "pw",
+            "MYSQL_DATABASE": "bot",
+            "LOTTERY_DEFAULT_ROLE_ID": "1",
+            "LLM_CHAT_SETUP": "0",
+            "SUMMARY_SETUP": "0",
+            "MCP_ENABLED": "0",
+        }
+    )
+    return env
+
+
+def test_env_example_disables_legacy_tool_mode_key() -> None:
+    lines = [
+        line.strip()
+        for line in (ROOT / ".env.example")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert "TOOL_CALL_MODE=native" in lines
+    assert not any(line.startswith("GEMINI_TOOL_CALL=") for line in lines)
+    assert any(
+        line.startswith("# GEMINI_TOOL_CALL=") for line in lines
+    )
+
+
+@pytest.mark.parametrize("mode", ["native", "custom", "disabled"])
+def test_env_example_mode_switch_has_no_legacy_conflict(mode: str) -> None:
+    env = _env_example()
+    env["TOOL_CALL_MODE"] = mode
+    config = load_config(env=env, runtime_file=None, require_secrets=False)
+    assert config.llm.tool_call_mode == mode
+
+
+def test_env_example_body_argument_uses_supported_fields() -> None:
+    env = _env_example()
+    body = parse_scalar_mapping(env.get("BODY_ARGUMENT", ""))
+    assert "temperature" not in body
+    assert "stream" not in body
+    assert env.get("LLM_STREAM") == "0"
