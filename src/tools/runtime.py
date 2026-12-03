@@ -453,6 +453,10 @@ class ToolRuntime:
         rejected: dict[str, str] = {}
         for index, image in enumerate(images):
             label = image_label(image, index)
+            # 首次准入时为无标签图片固化默认身份，后续阶段不得
+            # 根据筛选后的列表位置重新编号。
+            if not getattr(image, "label", ""):
+                image = replace(image, label=label)
             if getattr(image, "data", None) is None:
                 rejected[label] = "missing_data"
                 continue

@@ -666,7 +666,15 @@ class AgentService:
         for record in batch:
             kept: list[Any] = []
             rejected: dict[str, str] = {}
-            for index, image in enumerate(record.images):
+            # 若该记录尚未经过 ToolRuntime 准入，先在当前原始顺序上
+            # 固化默认标签，再执行累计预算裁剪。
+            images = tuple(
+                image
+                if getattr(image, "label", "")
+                else replace(image, label=image_label(image, index))
+                for index, image in enumerate(record.images)
+            )
+            for index, image in enumerate(images):
                 label = image_label(image, index)
                 size = len(image.data or b"")
                 if size > 0 and used + size > limit:

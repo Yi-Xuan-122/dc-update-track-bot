@@ -42,18 +42,19 @@ def _merge_trigger_message(
 ) -> list[discord.Message]:
     """确保触发 Chat 的消息存在于上下文中。
 
-    历史 API 可能没有返回刚刚发送的消息。补偿时按消息 ID 去重，
-    按雪花 ID 恢复时间顺序，并继续遵守历史消息数量上限。
+    输入与输出均为 Newest -> Oldest，保持 ChatHistoryTemplate 的
+    既有契约。补偿时按消息 ID 去重，按雪花 ID 降序排列，并保留
+    最新的 limit 条。
     """
 
     if limit <= 0:
         return []
     if any(item.id == trigger_message.id for item in messages):
-        return messages[-limit:]
+        return messages[:limit]
     merged = [item for item in messages if item.id != trigger_message.id]
     merged.append(trigger_message)
-    merged.sort(key=lambda item: item.id)
-    return merged[-limit:]
+    merged.sort(key=lambda item: item.id, reverse=True)
+    return merged[:limit]
 
 
 class LLM_Chat(commands.Cog):
@@ -131,6 +132,8 @@ class LLM_Chat(commands.Cog):
             timeout=self.config.chat.history_timeout,
         )
         messages = await self.bot.history.fetch(request)
+        # HistoryService 返回 Oldest -> Newest；ChatHistoryTemplate 的
+        # 既有输入契约是 Newest -> Oldest。
         ordered = list(reversed(messages))
         return _merge_trigger_message(ordered, trigger_message, history_limit)
 

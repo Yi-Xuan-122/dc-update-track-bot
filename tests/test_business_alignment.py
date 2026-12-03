@@ -1,16 +1,27 @@
 # pyright: reportArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false
 from __future__ import annotations
 
+import datetime
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from src.agent.service import AgentService, _custom_result
+from src.chat.chat_aux import ChatHistoryTemplate, chat_prompt_callback
 from src.chat.chat_src import LLM_Chat, _merge_trigger_message, load_chat_prompts
-from src.config import AgentSettings, ChatSettings, LLMSettings, MediaSettings
+from src.config import (
+    AgentSettings,
+    ChatSettings,
+    LLMSettings,
+    MCPSettings,
+    MediaSettings,
+    SchedulerSettings,
+    ToolSettings,
+)
 from src.core.errors import ConfigError
 from src.discord_output import smart_split_message
+from src.scheduler.service import HistoryService
 from src.llm.types import FinishReason, ImagePart
 from src.summary.summary_aux import parse_user_ids
 from src.summary.summary_command import (
@@ -19,7 +30,7 @@ from src.summary.summary_command import (
     summarizerCog,
 )
 from src.tools.models import ToolResultRecord, ToolStatus
-from src.tools.runtime import _render_image_markers
+from src.tools.runtime import ToolRuntime, _render_image_markers
 
 
 def fake_message(message_id: int) -> SimpleNamespace:
@@ -32,6 +43,8 @@ def fake_message(message_id: int) -> SimpleNamespace:
 
 
 class FakeHistory:
+    """按 HistoryService 契约返回 Oldest -> Newest。"""
+
     def __init__(self, messages: list[Any]) -> None:
         self.messages = messages
         self.requests: list[Any] = []
@@ -66,31 +79,196 @@ async def test_chat_history_request_uses_configured_limit() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_context_compensates_missing_trigger_message() -> None:
-    # FakeHistory 返回 Discord 历史 API 的顺序：新到旧。
-    cog = chat_stub(10, [fake_message(3), fake_message(2), fake_message(1)])
+    # FakeHistory 遵循 HistoryService 契约：Oldest -> Newest。
+    cog = chat_stub(10, [fake_message(1), fake_message(2), fake_message(3)])
     trigger = fake_message(4)
     result = await cog._fetch_anchored_history(trigger)
-    assert [item.id for item in result] == [1, 2, 3, 4]
+    assert [item.id for item in result] == [4, 3, 2, 1]
 
-    cog = chat_stub(3, [fake_message(3), fake_message(2), fake_message(1)])
+    cog = chat_stub(3, [fake_message(1), fake_message(2), fake_message(3)])
     result = await cog._fetch_anchored_history(trigger)
-    assert [item.id for item in result] == [2, 3, 4]
+    assert [item.id for item in result] == [4, 3, 2]
 
 
 @pytest.mark.asyncio
 async def test_chat_context_does_not_duplicate_trigger_message() -> None:
-    # FakeHistory 返回 Discord 历史 API 的顺序：新到旧。
-    messages = [fake_message(4), fake_message(2), fake_message(1)]
+    # FakeHistory 遵循 HistoryService 契约：Oldest -> Newest。
+    messages = [fake_message(1), fake_message(2), fake_message(4)]
     cog = chat_stub(10, messages)
     trigger = fake_message(4)
     result = await cog._fetch_anchored_history(trigger)
-    assert [item.id for item in result] == [1, 2, 4]
+    assert [item.id for item in result] == [4, 2, 1]
 
 
-def test_merge_trigger_message_keeps_time_order() -> None:
-    messages = [fake_message(1), fake_message(2), fake_message(3)]
+def test_merge_trigger_message_keeps_newest_first_order() -> None:
+    messages = [fake_message(3), fake_message(2), fake_message(1)]
     merged = _merge_trigger_message(messages, fake_message(4), 10)
-    assert [item.id for item in merged] == [1, 2, 3, 4]
+    assert [item.id for item in merged] == [4, 3, 2, 1]
+
+
+def chain_message(message_id: int, content: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=message_id,
+        content=content,
+        author=SimpleNamespace(
+            id=100 + message_id,
+            display_name=f"user{message_id}",
+            bot=False,
+        ),
+        created_at=datetime.datetime(
+            2024, 1, 1, tzinfo=datetime.timezone.utc
+        )
+        + datetime.timedelta(seconds=message_id),
+        reference=None,
+        attachments=[],
+        embeds=[],
+        snapshots=[],
+        guild=SimpleNamespace(id=1),
+        channel=SimpleNamespace(id=2),
+    )
+
+
+def chain_fetcher(chronological: list[Any]):
+    async def fetcher(channel_id: int, before: int | None, limit: int):
+        upper = before if before is not None else 10**12
+        page = [
+            item
+            for item in reversed(chronological)
+            if item.id < upper
+        ]
+        return page[:limit]
+
+    return fetcher
+
+
+async def build_chat_prompt(
+    monkeypatch,
+    chronological: list[Any],
+    trigger: Any,
+    limit: int,
+) -> tuple[list[Any], str]:
+    monkeypatch.setattr(
+        "src.chat.chat_aux.get_config",
+        lambda: SimpleNamespace(
+            chat=SimpleNamespace(image_view=False),
+            summary=SimpleNamespace(utc_zone=0),
+        ),
+    )
+    settings = SchedulerSettings(
+        history_page_size=2,
+        history_workers=1,
+        history_max_inflight=8,
+        history_max_per_user=4,
+        history_max_per_channel=4,
+        page_timeout=1.0,
+        backoff_initial=0.01,
+    )
+    service = HistoryService(
+        settings, chain_fetcher(chronological), clock=lambda: 0.0
+    )
+    await service.start()
+    try:
+        cog = LLM_Chat.__new__(LLM_Chat)
+        cog.config = SimpleNamespace(
+            chat=SimpleNamespace(
+                history_limit=limit,
+                history_timeout=5.0,
+            )
+        )
+        cog.bot = SimpleNamespace(history=service)
+        history = await cog._fetch_anchored_history(trigger)
+    finally:
+        await service.stop()
+    template = ChatHistoryTemplate(
+        bot_user=SimpleNamespace(id=999), admin_ids=set()
+    )
+    messages = await template.parse_messages(history, chat_prompt_callback)
+    messages = await template.finalize_prompt(
+        messages, chat_prompt_callback
+    )
+    return history, "".join(message.text() for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_chat_history_chain_orders_prompt_oldest_to_newest(
+    monkeypatch,
+) -> None:
+    history, text = await build_chat_prompt(
+        monkeypatch,
+        [
+            chain_message(1, "oldest"),
+            chain_message(2, "second"),
+            chain_message(3, "third"),
+        ],
+        chain_message(4, "trigger"),
+        10,
+    )
+    assert [item.id for item in history] == [4, 3, 2, 1]
+    assert text.count("trigger") == 1
+    assert (
+        text.index("oldest")
+        < text.index("second")
+        < text.index("third")
+        < text.index("trigger")
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_history_chain_matches_when_trigger_present(
+    monkeypatch,
+) -> None:
+    missing_history, missing_text = await build_chat_prompt(
+        monkeypatch,
+        [
+            chain_message(1, "oldest"),
+            chain_message(2, "second"),
+            chain_message(3, "third"),
+        ],
+        chain_message(4, "trigger"),
+        10,
+    )
+    present_history, present_text = await build_chat_prompt(
+        monkeypatch,
+        [
+            chain_message(1, "oldest"),
+            chain_message(2, "second"),
+            chain_message(3, "third"),
+            chain_message(4, "trigger"),
+        ],
+        chain_message(4, "trigger"),
+        10,
+    )
+    assert [item.id for item in missing_history] == [4, 3, 2, 1]
+    assert [item.id for item in present_history] == [4, 3, 2, 1]
+    assert missing_text.count("trigger") == 1
+    assert present_text.count("trigger") == 1
+    for text in (missing_text, present_text):
+        assert (
+            text.index("oldest")
+            < text.index("second")
+            < text.index("third")
+            < text.index("trigger")
+        )
+
+
+@pytest.mark.asyncio
+async def test_chat_history_chain_keeps_trigger_after_truncation(
+    monkeypatch,
+) -> None:
+    history, text = await build_chat_prompt(
+        monkeypatch,
+        [
+            chain_message(1, "oldest"),
+            chain_message(2, "second"),
+            chain_message(3, "third"),
+        ],
+        chain_message(4, "trigger"),
+        3,
+    )
+    assert [item.id for item in history] == [4, 3, 2]
+    assert "oldest" not in text
+    assert text.count("trigger") == 1
+    assert text.index("second") < text.index("third") < text.index("trigger")
 
 
 def test_member_filter_distinguishes_absent_and_invalid() -> None:
@@ -275,6 +453,49 @@ async def test_summary_delivery_marks_incomplete_report() -> None:
     embed = interaction.followup.calls[0]["embed"]
     assert "不完整" in embed.title
     assert "模型输出达到上限" in embed.description
+
+
+def test_unlabeled_image_identity_survives_first_admission_rejection(
+    monkeypatch,
+) -> None:
+    def validate(data: bytes, mime_type: str, max_bytes: int) -> str:
+        if data == b"bad":
+            raise ValueError("bad image")
+        return "image/png"
+
+    monkeypatch.setattr("src.tools.runtime.validate_image_bytes", validate)
+    runtime = ToolRuntime(ToolSettings(), MCPSettings())
+    valid, rejected = runtime._admit_images(
+        (
+            ImagePart(data=b"bad", mime_type="image/png"),
+            ImagePart(data=b"one", mime_type="image/png"),
+            ImagePart(data=b"two", mime_type="image/png"),
+        )
+    )
+    assert rejected == {"image[0]": "invalid_image"}
+    assert [image.label for image in valid] == ["image[1]", "image[2]"]
+
+
+def test_agent_budget_rejection_keeps_unlabeled_identity() -> None:
+    record = ToolResultRecord(
+        call_id="c1",
+        name="mcp_tool",
+        status=ToolStatus.SUCCESS,
+        content="result",
+        images=(
+            ImagePart(data=b"a" * 150, mime_type="image/png"),
+            ImagePart(data=b"b" * 70, mime_type="image/png"),
+        ),
+    )
+    service = AgentService.__new__(AgentService)
+    service.llm = SimpleNamespace(
+        media=SimpleNamespace(
+            settings=SimpleNamespace(max_agent_bytes=100)
+        )
+    )
+    admitted = service._admit_batch_images([], [record], 0)[0]
+    assert [image.label for image in admitted.images] == ["image[1]"]
+    assert "image[0]: agent_budget" in admitted.content
 
 
 def test_image_budget_keeps_label_correspondence() -> None:

@@ -65,13 +65,13 @@
 文件：`src/tools/runtime.py`
 
 - `_render_image_markers(content, rejected)`：只替换本阶段被拒绝图片的占位标记；已通过单图准入的标记保留到 Agent 累计预算检查之后。
-- `_admit_images`：返回 `dict[label, reason]`，拒绝原因包括 `missing_data` 与 `invalid_image`。
+- `_admit_images`：首次准入时为无标签图片固化默认标签，返回 `dict[label, reason]`，拒绝原因包括 `missing_data` 与 `invalid_image`。
 - `ToolRuntime.execute`：先完成图片准入与标记渲染，再截断正文，最后追加明确的拒绝记录。
 
 文件：`src/agent/service.py`
 
 - 新增 `_render_admitted_image_markers(content, images, rejected)`：在累计预算检查后把占位标记渲染为 `attached` 或 `not provided (reason)`。
-- `_admit_batch_images`：按标签记录累计预算拒绝原因，更新正文描述，并裁剪 `record.images`。
+- `_admit_batch_images`：在累计预算裁剪前为无标签图片固化默认标签，按标签记录拒绝原因，更新正文描述，并裁剪 `record.images`。
 - `_resolve_initial_images`：URL 图片解析为二进制时保留 `label`。
 - `_execute_tool_batch`：串行与并行结果变量分别命名，消除同名重定义。
 
@@ -129,12 +129,14 @@ IMG-01 与 P2-09 在基线代码中已经具备：Custom 模式把 `record.image
 - T-01 `test_chat_history_request_uses_configured_limit`
 - T-02 `test_summary_rejects_count_over_history_max`
 - T-03 `test_member_filter_distinguishes_absent_and_invalid`
-- T-04 `test_chat_context_compensates_missing_trigger_message`、`test_chat_context_does_not_duplicate_trigger_message`、`test_merge_trigger_message_keeps_time_order`
+- T-04 `test_chat_context_compensates_missing_trigger_message`、`test_chat_context_does_not_duplicate_trigger_message`、`test_merge_trigger_message_keeps_newest_first_order`
 - T-06 `test_image_budget_keeps_label_correspondence`、`test_image_marker_rendering_reports_rejection`
 - T-08 `test_native_chat_initializes_without_custom_prompt_files`、`test_disabled_chat_initializes_without_custom_prompt_files`、`test_custom_chat_requires_custom_prompt_files`
 - T-09 `test_summary_completion_classification`
 - T-10 `test_summary_delivery_reports_partial_delivery`、`test_summary_delivery_marks_incomplete_report`
 - T-11 `test_code_block_with_oversized_header_terminates`、`test_normal_code_block_split_respects_limit`
+- SCENE-05 调用链 `test_chat_history_chain_orders_prompt_oldest_to_newest`、`test_chat_history_chain_matches_when_trigger_present`、`test_chat_history_chain_keeps_trigger_after_truncation`
+- IMG-02 `test_unlabeled_image_identity_survives_first_admission_rejection`、`test_agent_budget_rejection_keeps_unlabeled_identity`
 
 复用并确认的基线测试：
 
@@ -157,7 +159,7 @@ pyright
 0 errors, 0 warnings, 0 informations
 
 python -m pytest -q
-146 passed, 1 warning
+151 passed, 1 warning
 ```
 
 唯一警告为第三方 `discord/player.py` 的 `audioop` 弃用提示，与本次整改无关。
@@ -185,3 +187,21 @@ python -m pytest -q
 - 未执行生产数据库迁移。
 
 上述未完成项不影响本轮 A、B、C、D 组业务调用链整改的交付。
+
+## 9. 定向复审剩余两项补充
+
+### SCENE-05
+
+- `_merge_trigger_message` 的输入与输出统一为 Newest -> Oldest。
+- 触发消息已存在时返回 `messages[:limit]`；缺失时补入后按消息 ID 降序排列，返回 `merged[:limit]`。
+- 触发消息是当前最新消息，降序截断会优先保留它，不会因数量限制丢弃当前问题。
+- FakeHistory 测试改为遵循 HistoryService 的 Oldest -> Newest 返回契约。
+- 新增 HistoryService 返回、触发消息补偿、ChatHistoryTemplate、最终 Prompt 的调用链测试，覆盖触发消息存在、缺失与数量截断。
+- 未修改 HistoryService 的现有排序契约。
+
+### IMG-02
+
+- `ToolRuntime._admit_images` 在首次准入时为无标签图片写入稳定的默认 `label`，拒绝原因使用原始索引。
+- `AgentService._admit_batch_images` 在累计预算裁剪前为尚未标记的图片固化默认标签，后续不再按筛选后的列表位置重新编号。
+- DiscordTool 的显式用途标签保持不变。
+- `structured_content` 未改动。当前模型回填使用 `content`，本轮不扩大结构化结果系统的设计范围。
