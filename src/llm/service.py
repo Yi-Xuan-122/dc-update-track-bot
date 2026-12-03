@@ -8,7 +8,7 @@ import logging
 from typing import Any, AsyncIterator, Mapping
 
 from src.config import LLMSettings
-from src.llm.media import MediaService
+from src.llm.media import MediaService, validate_image_bytes
 from src.llm.providers import create_provider
 from src.llm.transport import Transport, TransportConfig
 from src.llm.types import (
@@ -40,10 +40,12 @@ class LLMService:
         transport: Transport | None = None,
         media: MediaService | None = None,
         transport_config: TransportConfig | None = None,
+        owns_media: bool = True,
     ) -> None:
         self.settings = settings
         self.transport = transport or Transport(transport_config)
         self.media = media
+        self._owns_media = owns_media
         self.provider = create_provider(settings, self.transport)
         self._owns_transport = transport is None
         self._active = 0
@@ -233,9 +235,16 @@ class LLMService:
                     raise LLMProtocolError("单次请求图片总量超过上限")
                 return ImagePart(data=blob.data, mime_type=blob.mime_type)
             if image.data is not None:
+                actual_mime = validate_image_bytes(
+                    image.data,
+                    image.mime_type,
+                    media.settings.max_image_bytes,
+                )
                 total_bytes += len(image.data)
                 if total_bytes > limit:
                     raise LLMProtocolError("单次请求图片总量超过上限")
+                if actual_mime != image.mime_type:
+                    return dataclasses.replace(image, mime_type=actual_mime)
             return image
 
         messages: list[Message] = []
@@ -276,7 +285,7 @@ class LLMService:
                 )
         if self._owns_transport:
             await self.transport.close()
-        if self.media is not None:
+        if self.media is not None and self._owns_media:
             await self.media.close()
 
 

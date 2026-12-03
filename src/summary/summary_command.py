@@ -22,13 +22,16 @@ class summarizerCog(commands.Cog):
         bot: Any,
         config: AppConfig | None = None,
         llm: LLMService | None = None,
+        media: MediaService | None = None,
     ):
         self.bot = bot
         cfg = config or get_config()
         self.config = cfg
         try:
             self.llm = llm or LLMService(
-                cfg.llm, media=MediaService(cfg.media)
+                cfg.llm,
+                media=media or MediaService(cfg.media),
+                owns_media=media is None,
             )
             self.prompt = read_text(cfg.summary.prompt_file)
             logging.info("Summary Cog loaded")

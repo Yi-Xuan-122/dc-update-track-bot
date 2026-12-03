@@ -24,11 +24,13 @@ class CustomToolParse:
 
 
 def parse_custom_tool(text: str) -> CustomToolParse | None:
-    if len(text.encode("utf-8")) > _MAX_TEXT_BYTES:
-        return CustomToolParse(None, text, "工具调用文本超过上限")
+    # 先判断是否存在工具标记；没有标记的长文本是普通回复，
+    # 不能误报为工具调用语法错误。
     match = _PATTERN.search(text)
     if match is None:
         return None
+    if len(text.encode("utf-8")) > _MAX_TEXT_BYTES:
+        return CustomToolParse(None, text, "工具调用文本超过上限")
     content = match.group(1).strip()
     model_text = (
         text

@@ -32,6 +32,7 @@ from src.core.lifecycle import (
     ModuleState,
 )
 from src.database import Database
+from src.llm.media import MediaService
 from src.scheduler.models import FetchError, HistoryRequest
 from src.scheduler.service import HistoryError, HistoryService
 from src.tools.models import Authority, ToolContext, ToolPolicy
@@ -60,6 +61,7 @@ class MyBot(commands.Bot):
         self.lifecycle = ApplicationLifecycle()
         self.health = HealthRegistry()
         self.database = Database(config.database)
+        self.media = MediaService(config.media)
         self.history = HistoryService(
             config.scheduler,
             self._fetch_history_page,
@@ -69,6 +71,7 @@ class MyBot(commands.Bot):
             config.tools,
             config.mcp,
             authorization_checker=self._check_tool_authorization,
+            media=self.media,
         )
         self.db_pool = None
         self.thread_creation_queue: asyncio.Queue[discord.Thread] = asyncio.Queue(
@@ -80,6 +83,7 @@ class MyBot(commands.Bot):
         self._closing = False
         self._ready_logged = False
         self._retiring: set[asyncio.Task[None]] = set()
+        self._reload_lock = asyncio.Lock()
         self.health.register("database")
         self.health.register("thread_notifier")
         self.health.register("lottery_scheduler")
@@ -220,6 +224,7 @@ class MyBot(commands.Bot):
                     discord_tool=old_tools.discord_tool,
                     owns_discord_tool=False,
                     authorization_checker=self._check_tool_authorization,
+                    media=self.media,
                 )
                 await new_tools.start(self, candidate)
                 if new_tools.mcp is not None:
@@ -232,11 +237,15 @@ class MyBot(commands.Bot):
             if candidate.chat.enabled:
                 from src.chat.chat_src import LLM_Chat
 
-                new_chat = LLM_Chat(self, candidate, target_tools)
+                new_chat = LLM_Chat(
+                    self, candidate, target_tools, media=self.media
+                )
             if candidate.summary.enabled:
                 from src.summary.summary_command import summarizerCog
 
-                new_summary = summarizerCog(self, candidate)
+                new_summary = summarizerCog(
+                    self, candidate, media=self.media
+                )
                 if new_summary.llm is None:
                     raise ConfigError("Summary 新代际初始化失败")
             return new_chat, new_summary, old_tools, target_tools
@@ -306,7 +315,9 @@ class MyBot(commands.Bot):
             if force_reload:
                 await self._remove_cog_if_loaded("summarizerCog")
             if self.get_cog("summarizerCog") is None:
-                result = self.add_cog(summarizerCog(self))
+                result = self.add_cog(
+                    summarizerCog(self, media=self.media)
+                )
                 if inspect.isawaitable(result):
                     await result
                 log.info("Summary 功能已加载", extra={"event": "cog_loaded"})
@@ -319,7 +330,7 @@ class MyBot(commands.Bot):
             if force_reload:
                 await self._remove_cog_if_loaded("LLM_Chat")
             if self.get_cog("LLM_Chat") is None:
-                result = self.add_cog(LLM_Chat(self))
+                result = self.add_cog(LLM_Chat(self, media=self.media))
                 if inspect.isawaitable(result):
                     await result
                 log.info("LLM Chat 功能已加载", extra={"event": "cog_loaded"})
@@ -330,9 +341,14 @@ class MyBot(commands.Bot):
         """读取候选配置并发布快照。
 
         L1 直接更新；L2 重新创建 LLM/Chat/Summary 服务或 MCP 管理器；
-        L3 键由 prepare_reload 直接拒绝。
+        L3 键由 prepare_reload 直接拒绝。整个流程串行执行，避免两次
+        热更新在候选准备、旧代际摘除与发布之间交错。
         """
 
+        async with self._reload_lock:
+            return await self._reload_runtime_settings_locked()
+
+    async def _reload_runtime_settings_locked(self) -> dict[str, Any]:
         current = get_config()
         prepared = prepare_reload(
             current, runtime_file=self.runtime_file, require_secrets=True
@@ -340,16 +356,7 @@ class MyBot(commands.Bot):
         if prepared.diff.l2_keys:
             await self._apply_l2(prepared)
         else:
-            publish(prepared)
-            self.config = prepared.candidate
-            self.apply_settings(self.config)
-            # 纯 L1 只刷新快照与现有 Cog 的配置，不重建 LLM/Chat/Summary 代际。
-            for cog_name in ("LLM_Chat", "summarizerCog"):
-                cog = self.get_cog(cog_name)
-                update = getattr(cog, "update_config", None)
-                if update is not None:
-                    update(self.config)
-            await self.sync_llm_related_cogs()
+            await self._apply_l1(prepared)
         level = logging.getLevelName(self.config.logging.level.upper())
         logging.getLogger().setLevel(level if isinstance(level, int) else logging.INFO)
         return {
@@ -360,6 +367,36 @@ class MyBot(commands.Bot):
             "log_level": self.config.logging.level,
             "changed_keys": list(prepared.diff.changed_keys),
         }
+
+    async def _apply_l1(self, prepared: Any) -> None:
+        """先应用快照与 Cog 配置，全部成功后再发布 get_config()。"""
+
+        previous = self.config
+        candidate = prepared.candidate
+        try:
+            self.apply_settings(candidate)
+            for cog_name in ("LLM_Chat", "summarizerCog"):
+                cog = self.get_cog(cog_name)
+                update = getattr(cog, "update_config", None)
+                if update is not None:
+                    update(candidate)
+            await self.sync_llm_related_cogs()
+        except Exception:
+            try:
+                self.apply_settings(previous)
+                for cog_name in ("LLM_Chat", "summarizerCog"):
+                    cog = self.get_cog(cog_name)
+                    update = getattr(cog, "update_config", None)
+                    if update is not None:
+                        update(previous)
+            except Exception:
+                log.exception(
+                    "L1 配置回滚失败",
+                    extra={"event": "config_l1_rollback_failed"},
+                )
+            raise
+        publish(prepared)
+        self.config = candidate
 
     async def setup_hook(self) -> None:
         config = self.config
@@ -498,6 +535,7 @@ class MyBot(commands.Bot):
                 )
 
         await self.tools.close()
+        await self.media.close()
         await self.database.close()
         try:
             await super().close()
@@ -583,6 +621,12 @@ class MyBot(commands.Bot):
             parent = channel.parent
             if parent is None or not parent.permissions_for(member).view_channel:  # type: ignore[arg-type]
                 return False
+            if channel.is_private() and not (
+                permissions.administrator
+                or permissions.manage_threads
+                or await self._is_private_thread_member(channel, member)
+            ):
+                return False
         return all(
             bool(getattr(permissions, permission, False))
             for permission in policy.required_permissions
@@ -611,6 +655,8 @@ class MyBot(commands.Bot):
             raise HistoryError("access_denied", "无法确认 Bot 的服务器成员身份")
         if not self._can_read_history_channel(channel, me):
             raise HistoryError("access_denied", "Bot 缺少读取目标频道的权限")
+        if isinstance(channel, discord.Thread) and channel.is_private():
+            await self._ensure_private_thread_access(channel, me, "Bot")
 
         # 调用者必须当前仍是目标 Guild 成员，并拥有目标频道读取权限。
         member = guild.get_member(request.requester_id)
@@ -621,6 +667,10 @@ class MyBot(commands.Bot):
                 raise HistoryError("access_denied", "请求者不在目标服务器")
         if not self._can_read_history_channel(channel, member):
             raise HistoryError("access_denied", "请求者缺少读取目标频道的权限")
+        if isinstance(channel, discord.Thread) and channel.is_private():
+            await self._ensure_private_thread_access(
+                channel, member, "请求者"
+            )
 
         allowed = self.config.llm.allow_channels
         parent_id = getattr(channel, "parent_id", None)
@@ -644,6 +694,31 @@ class MyBot(commands.Bot):
             if not parent_permissions.view_channel:
                 return False
         return True
+
+    async def _is_private_thread_member(
+        self,
+        thread: discord.Thread,
+        member: discord.abc.User | discord.Member,
+    ) -> bool:
+        try:
+            members = await thread.fetch_members()
+        except (discord.Forbidden, discord.HTTPException):
+            return False
+        return any(item.id == member.id for item in members)
+
+    async def _ensure_private_thread_access(
+        self,
+        thread: discord.Thread,
+        member: discord.abc.User | discord.Member,
+        label: str,
+    ) -> None:
+        permissions = thread.permissions_for(member)  # type: ignore[arg-type]
+        if permissions.administrator or permissions.manage_threads:
+            return
+        if not await self._is_private_thread_member(thread, member):
+            raise HistoryError(
+                "access_denied", f"{label}不是该私有帖子的成员"
+            )
 
     async def on_ready(self) -> None:
         if self._ready_logged:

@@ -257,8 +257,12 @@ def _content_text(
 def _check_response_size(value: Any, limit: int) -> None:
     """检查 SDK 已解析对象的大小。
 
-    SSE 的接收阶段上限由 ``max_sse_event_size`` 约束，HTTP 响应若声明
-    Content-Length 会先检查；未声明长度或 JSON 响应只能在解析完成后检查。
+    接收阶段边界：
+    - Streamable HTTP 的 SSE 事件由 SDK 的 ``max_sse_event_size`` 限制；
+    - 声明 ``Content-Length`` 的 HTTP 响应在读取前检查；
+    - 未声明长度的 chunked JSON、压缩正文与 stdio 消息没有 SDK 级
+      统一接收上限，只能在完整读取和解析后检查。该检查不是严格的
+      接收阶段上限，调用方必须把它视为最后一道边界。
     """
 
     try:

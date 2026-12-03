@@ -42,24 +42,30 @@ class Database:
         delay = self.settings.retry_initial
         last_error: BaseException | None = None
         for attempt in range(1, self.settings.startup_attempts + 1):
+            pool: aiomysql.Pool | None = None
             try:
-                pool = await aiomysql.create_pool(
-                    host=self.settings.host,
-                    port=self.settings.port,
-                    user=self.settings.user,
-                    password=self.settings.password,
-                    db=self.settings.database,
-                    minsize=1,
-                    maxsize=self.settings.pool_size,
-                    pool_recycle=self.settings.pool_recycle,
-                    autocommit=False,
-                    connect_timeout=self.settings.connect_timeout,
-                    charset="utf8mb4",
-                )
-                async with pool.acquire() as conn:
-                    async with conn.cursor() as cursor:
-                        await cursor.execute("SELECT 1")
-                        await cursor.fetchone()
+                # connect_timeout 必须覆盖建池与首次健康检查，避免
+                # 单次尝试无限阻塞。
+                async with asyncio.timeout(self.settings.connect_timeout):
+                    pool = await aiomysql.create_pool(
+                        host=self.settings.host,
+                        port=self.settings.port,
+                        user=self.settings.user,
+                        password=self.settings.password,
+                        db=self.settings.database,
+                        minsize=1,
+                        maxsize=self.settings.pool_size,
+                        pool_recycle=self.settings.pool_recycle,
+                        autocommit=False,
+                        connect_timeout=self.settings.connect_timeout,
+                        charset="utf8mb4",
+                    )
+                    if pool is None:
+                        raise RuntimeError("候选连接池创建失败")
+                    async with pool.acquire() as conn:
+                        async with conn.cursor() as cursor:
+                            await cursor.execute("SELECT 1")
+                            await cursor.fetchone()
                 self.pool = pool
                 self._started = True
                 log.info(
@@ -69,6 +75,8 @@ class Database:
                 return
             except Exception as exc:  # 连接失败需要重试并保留最后一次原因
                 last_error = exc
+                if pool is not None:
+                    await _close_candidate_pool(pool)
                 log.warning(
                     "数据库连接失败 attempt=%s/%s error=%s",
                     attempt,
@@ -137,4 +145,23 @@ class Database:
         log.info(
             "数据库连接池已关闭",
             extra={"event": "db_pool_closed", "category": "runtime"},
+        )
+
+
+async def _close_candidate_pool(pool: aiomysql.Pool) -> None:
+    """回收初始化失败时创建的候选连接池。"""
+
+    try:
+        pool.close()
+    except Exception:
+        log.warning(
+            "候选连接池 close 失败",
+            extra={"event": "db_candidate_close_failed", "category": "runtime"},
+        )
+    try:
+        await asyncio.wait_for(pool.wait_closed(), timeout=5.0)
+    except Exception:
+        log.warning(
+            "候选连接池等待关闭失败",
+            extra={"event": "db_candidate_wait_failed", "category": "runtime"},
         )

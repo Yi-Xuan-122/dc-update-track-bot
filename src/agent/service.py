@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from src.agent.models import (
     TRANSITIONS,
@@ -133,9 +133,13 @@ class AgentService:
             snapshot_id=uuid.uuid4().hex,
         )
         visible = (
-            self.tools.visible(context, self.settings.max_visible_tools)
-            if mode != "disabled"
-            else ()
+            request.tool_definitions
+            if request.tool_definitions is not None
+            else (
+                self.tools.visible(context, self.settings.max_visible_tools)
+                if mode != "disabled"
+                else ()
+            )
         )
         snapshot_for = getattr(self.tools, "snapshot_for", None)
         snapshot = (
@@ -159,9 +163,11 @@ class AgentService:
         )
         messages = list(request.messages)
         usage = Usage()
+        usage_started = False
         records: list[ToolResultRecord] = []
         rounds = 0
         calls = 0
+        budget = _RetryBudget(self.settings.extra_retries)
         max_rounds = min(request.max_rounds, self.settings.max_tool_rounds)
         max_calls = min(request.max_calls, self.settings.max_tool_calls)
         state = AgentState.PREPARING
@@ -185,7 +191,7 @@ class AgentService:
                 stop_sequences=request.stop_sequences,
             )
             try:
-                response = await self._complete(llm_request, deadline)
+                response = await self._complete(llm_request, deadline, budget)
             except asyncio.CancelledError:
                 raise
             except AgentError as exc:
@@ -208,8 +214,45 @@ class AgentService:
                     error_code=exc.category,
                     message=exc.message,
                 )
-            usage = usage.merged(response.usage)
+            if usage_started:
+                usage = usage.added(response.usage)
+            else:
+                # 第一轮直接采用其完整快照；后续轮次逐字段累加，
+                # 任一轮缺失的字段保持未知。
+                usage = response.usage
+                usage_started = True
             state = _advance(state, AgentState.PROCESSING)
+
+            # 不完整、异常结束或冲突的响应不得触发实际工具执行。
+            if response.finish_reason in {
+                FinishReason.BLOCKED,
+                FinishReason.MAX_TOKENS,
+                FinishReason.UNKNOWN,
+            }:
+                return AgentResult(
+                    state=AgentState.FAILED,
+                    text=response.text,
+                    usage=usage,
+                    finish_reason=response.finish_reason,
+                    rounds=rounds,
+                    tool_calls=calls,
+                    tool_results=tuple(records),
+                    error_code="blocked_or_truncated",
+                )
+            if response.tool_calls and response.finish_reason not in {
+                FinishReason.TOOL_CALLS,
+                FinishReason.COMPLETED,
+            }:
+                return AgentResult(
+                    state=AgentState.FAILED,
+                    text=response.text,
+                    usage=usage,
+                    finish_reason=response.finish_reason,
+                    rounds=rounds,
+                    tool_calls=calls,
+                    tool_results=tuple(records),
+                    error_code="invalid_tool_response",
+                )
 
             if response.tool_calls:
                 if time.monotonic() >= deadline:
@@ -246,9 +289,7 @@ class AgentService:
                         batch[index] = record
                     # 总时限在批次中途到达时，未执行的调用仍必须有结构化结果。
                     for index, call in pending[len(executed) :]:
-                        batch[index] = _deadline_record(
-                            call, self._tool_is_read_only(call.name)
-                        )
+                        batch[index] = _not_started_record(call)
                 completed = [record for record in batch if record is not None]
                 records.extend(completed)
                 state = _advance(state, AgentState.TOOL_RESULT)
@@ -354,21 +395,6 @@ class AgentService:
                 )
 
             text = response.text
-            if response.finish_reason in {
-                FinishReason.BLOCKED,
-                FinishReason.MAX_TOKENS,
-                FinishReason.UNKNOWN,
-            }:
-                return AgentResult(
-                    state=AgentState.FAILED,
-                    text=text,
-                    usage=usage,
-                    finish_reason=response.finish_reason,
-                    rounds=rounds,
-                    tool_calls=calls,
-                    tool_results=tuple(records),
-                    error_code="blocked_or_truncated",
-                )
             state = _advance(state, AgentState.RESPONDING)
             state = _advance(state, AgentState.COMPLETED)
             return AgentResult(
@@ -393,13 +419,13 @@ class AgentService:
     async def _execute_tool(self, call: ToolCall, context: ToolContext, snapshot: ToolSnapshot, deadline: float) -> ToolResultRecord:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return _deadline_record(call, self._tool_is_read_only(call.name))
+            # 确定尚未进入执行，不得标记为副作用未知。
+            return _not_started_record(call)
         try:
             async with asyncio.timeout(remaining):
                 return await self.tools.execute(call, context, snapshot)
         except TimeoutError:
-            # 外层总时限到达；已执行的副作用仍由 ToolRuntime 内部决定，
-            # 这里只能给出与工具副作用分类一致的终止结果。
+            # 外层总时限到达；执行可能已经开始，按副作用分类给出结果。
             return _deadline_record(call, self._tool_is_read_only(call.name))
 
     def _tool_is_read_only(self, name: str) -> bool:
@@ -447,8 +473,12 @@ class AgentService:
 
         return list(await asyncio.gather(*(one(call) for call in calls)))
 
-    async def _complete(self, request: LLMRequest, deadline: float) -> LLMResponse:
-        extra_used = 0
+    async def _complete(
+        self,
+        request: LLMRequest,
+        deadline: float,
+        budget: "_RetryBudget",
+    ) -> LLMResponse:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -457,7 +487,8 @@ class AgentService:
                 async with asyncio.timeout(
                     min(remaining, self.settings.request_timeout)
                 ):
-                    # Provider 请求自身最多 attempts 次；外层只计量额外重试。
+                    # Provider 请求自身最多 attempts 次；外层只计量整个
+                    # Agent 共享的额外重试预算。
                     return await self.llm.complete(
                         request, attempts=self.settings.attempts
                     )
@@ -466,10 +497,11 @@ class AgentService:
             except TimeoutError as exc:
                 raise AgentError("Agent 请求超时", code="agent_timeout") from exc
             except LLMError as exc:
-                if not exc.retryable or extra_used >= self.settings.extra_retries:
+                if not exc.retryable or budget.remaining <= 0:
                     raise
-                extra_used += 1
-                delay = min(2 ** (extra_used - 1), 30.0)
+                budget.remaining -= 1
+                used = self.settings.extra_retries - budget.remaining
+                delay = min(2 ** (used - 1), 30.0)
                 remaining = deadline - time.monotonic()
                 if remaining <= delay:
                     raise AgentError("Agent 总时限已到", code="agent_timeout") from exc
@@ -490,6 +522,11 @@ def _deadline_result(
         tool_results=tuple(records),
         error_code="agent_timeout",
     )
+
+
+@dataclass
+class _RetryBudget:
+    remaining: int
 
 
 def _advance(current: AgentState, target: AgentState) -> AgentState:
@@ -522,6 +559,17 @@ def _deadline_record(call: ToolCall, read_only: bool) -> ToolResultRecord:
             ToolStatus.TIMEOUT if read_only else ToolStatus.OUTCOME_UNKNOWN
         ),
         content="Error: agent_timeout",
+        error_code="agent_timeout",
+        provider_id=call.provider_id,
+    )
+
+
+def _not_started_record(call: ToolCall) -> ToolResultRecord:
+    return ToolResultRecord(
+        call_id=call.id,
+        name=call.name,
+        status=ToolStatus.TIMEOUT,
+        content="Error: agent_timeout_before_start",
         error_code="agent_timeout",
         provider_id=call.provider_id,
     )

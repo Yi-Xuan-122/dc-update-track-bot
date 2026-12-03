@@ -5,8 +5,11 @@ import discord
 import random
 from dataclasses import replace
 from src.config import get_config
+from src.core.timeutil import convert_to_local_timezone as _convert_time
 from src.llm.types import ContentPart, ImagePart, Message, Role, TextPart
-from src.summary.summary_aux import convert_to_local_timezone
+
+def _local_time(value: datetime.datetime) -> datetime.datetime:
+    return _convert_time(value, get_config().summary.utc_zone)
 
 log = logging.getLogger(__name__)
 
@@ -312,12 +315,12 @@ class ChatHistoryTemplate:
             pass_time_str = ""
             current_time = items.created_at
             if self.last_timestamp is None:
-                pass_time_str = f"\n[时间:{convert_to_local_timezone(current_time)}]\n"
+                pass_time_str = f"\n[时间:{_local_time(current_time)}]\n"
             else:
                 time_diff = current_time - self.last_timestamp
                 if time_diff.total_seconds() > 300:
                     minutes_passed = int(time_diff.total_seconds() // 60)
-                    pass_time_str = f"\n[System Seed:{self.seed}]: ---(过了{minutes_passed}分钟后，当前时间:{convert_to_local_timezone(current_time)})\n"
+                    pass_time_str = f"\n[System Seed:{self.seed}]: ---(过了{minutes_passed}分钟后，当前时间:{_local_time(current_time)})\n"
             self.last_timestamp = current_time
 
             # --- 回复引用逻辑 ---
@@ -389,7 +392,7 @@ class ChatHistoryTemplate:
         return main_prompt
 
     async def finalize_prompt(self, main_prompt: Any, post_processing_callback: PostProcessing) -> Any:
-        current_time_str = convert_to_local_timezone(datetime.datetime.now(datetime.timezone.utc)) if self.last_timestamp is None else convert_to_local_timezone(self.last_timestamp)
+        current_time_str = _local_time(datetime.datetime.now(datetime.timezone.utc)) if self.last_timestamp is None else _local_time(self.last_timestamp)
         
         member_list_parts = [
             f"\n[System Seed:{self.seed}:当前记录结束时间:{current_time_str}]",

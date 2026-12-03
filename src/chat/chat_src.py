@@ -12,7 +12,7 @@ from src.config import AppConfig, get_config, read_text
 from src.discord_output import smart_split_message
 from src.llm import LLMService, MediaService, Message, Role, TextPart
 from src.scheduler.models import HistoryRequest
-from src.tools.models import ToolContext
+from src.tools.models import ToolContext, ToolDefinition
 from src.tools.runtime import ToolRuntime
 
 
@@ -22,12 +22,18 @@ class LLM_Chat(commands.Cog):
         bot,
         config: AppConfig | None = None,
         tools: ToolRuntime | None = None,
+        media: MediaService | None = None,
     ):
         self.bot = bot
         cfg = config or get_config()
         self.config = cfg
         self.tools = tools or bot.tools
-        self.llm = LLMService(cfg.llm, media=MediaService(cfg.media))
+        self._media = media
+        self.llm = LLMService(
+            cfg.llm,
+            media=media or MediaService(cfg.media),
+            owns_media=media is None,
+        )
         self.agent = AgentService(self.llm, self.tools, cfg.agent)
         self.system_prompt = read_text(cfg.chat.prompt_file)
         self.custom_prompt_1 = read_text(cfg.chat.custom_prompt_1_file)
@@ -80,7 +86,13 @@ class LLM_Chat(commands.Cog):
         messages = await self.bot.history.fetch(request)
         return list(reversed(messages))
 
-    def _build_system_prompt(self, seed: int, mode: str, context: ToolContext) -> str:
+    def _build_system_prompt(
+        self,
+        seed: int,
+        mode: str,
+        context: ToolContext,
+        visible: tuple[ToolDefinition, ...],
+    ) -> str:
         suffix = f"\n[System Seed : {seed}]。"
         if mode == "custom":
             suffix += (
@@ -94,7 +106,9 @@ class LLM_Chat(commands.Cog):
         system = self.system_prompt + suffix
         if mode == "custom":
             custom_prompt = self.tools.custom_tools_prompt(
-                context, self.config.agent.max_visible_tools
+                context,
+                self.config.agent.max_visible_tools,
+                visible,
             )
             if custom_prompt:
                 system += "\n" + custom_prompt
@@ -176,7 +190,16 @@ class LLM_Chat(commands.Cog):
                     messages, chat_prompt_callback
                 )
                 mode = cfg.llm.tool_call_mode
-                system = self._build_system_prompt(processor.seed, mode, context)
+                visible = (
+                    self.tools.visible(
+                        context, cfg.agent.max_visible_tools
+                    )
+                    if mode != "disabled"
+                    else ()
+                )
+                system = self._build_system_prompt(
+                    processor.seed, mode, context, visible
+                )
                 if mode == "custom":
                     messages.append(
                         Message(
@@ -198,6 +221,7 @@ class LLM_Chat(commands.Cog):
                         else ()
                     ),
                     stream=cfg.llm.stream,
+                    tool_definitions=visible,
                 )
                 started = time.time()
                 result = await self.agent.run(request, context)

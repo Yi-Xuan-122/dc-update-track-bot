@@ -14,6 +14,7 @@ from src.chat.tool_src.custom_tool.DiscordTool import DiscordTool
 from src.chat.tool_src.custom_tool.WebPageContextTool import WebPageContextTool
 from src.chat.tool_src.custom_tool.searxng import SearxngTool
 from src.config import AppConfig, MCPSettings, ToolSettings, get_config, read_text
+from src.llm.media import MediaService
 from src.llm.types import ToolCall
 from src.mcp.client import MCPClientError
 from src.mcp.manager import MCPManager, MCPToolSpec
@@ -46,6 +47,7 @@ class ToolRuntime:
         discord_tool: DiscordTool | None = None,
         owns_discord_tool: bool = True,
         authorization_checker: AuthorizationChecker | None = None,
+        media: MediaService | None = None,
     ) -> None:
         self.settings = tool_settings
         self.mcp_settings = mcp_settings
@@ -53,13 +55,14 @@ class ToolRuntime:
             schema_max_bytes=tool_settings.schema_max_bytes,
             schema_max_depth=tool_settings.schema_max_depth,
         )
-        self.discord_tool = discord_tool or DiscordTool()
+        self.discord_tool = discord_tool or DiscordTool(media=media)
         self._owns_discord_tool = owns_discord_tool
         self.mcp: MCPManager | None = None
         self.on_mcp_state: Callable[[str, str], None] | None = None
         self.authorization_checker = authorization_checker
         self._semaphore = asyncio.Semaphore(tool_settings.global_concurrency)
         self._pending = 0
+        self.outcome_unknown_on_cancel = 0
         self._started = False
 
     def set_bot(self, bot: Any) -> None:
@@ -164,10 +167,17 @@ class ToolRuntime:
         return self.mcp.snapshot() if self.mcp is not None else {}
 
     def custom_tools_prompt(
-        self, context: ToolContext, max_tools: int
+        self,
+        context: ToolContext,
+        max_tools: int,
+        definitions: tuple[ToolDefinition, ...] | None = None,
     ) -> str:
-        definitions = self.registry.visible(context, max_tools)
-        if not definitions:
+        visible = (
+            definitions
+            if definitions is not None
+            else self.registry.visible(context, max_tools)
+        )
+        if not visible:
             return ""
         schema = json.dumps(
             {
@@ -177,7 +187,7 @@ class ToolRuntime:
                         "description": item.description,
                         "parameters": item.input_schema,
                     }
-                    for item in definitions
+                    for item in visible
                 ]
             },
             ensure_ascii=False,
@@ -224,6 +234,7 @@ class ToolRuntime:
             return _failure(
                 call, ToolStatus.LIMIT_EXCEEDED, "tool_pending_limit", started
             )
+        started_execution = False
         try:
             try:
                 async with self._semaphore:
@@ -253,7 +264,24 @@ class ToolRuntime:
                         return _failure(
                             call, ToolStatus.ACCESS_DENIED, "access_denied", started
                         )
-                    registration = current
+                    # 授权检查可能等待外部 API；返回后必须确认工具身份
+                    # 与版本没有在执行前被替换。
+                    confirmed = self.registry.resolve(call.name)
+                    if (
+                        confirmed is None
+                        or confirmed.definition.version
+                        != current.definition.version
+                        or confirmed.definition.internal_name
+                        != current.definition.internal_name
+                    ):
+                        return _failure(
+                            call,
+                            ToolStatus.UNAVAILABLE,
+                            "tool_version_changed",
+                            started,
+                        )
+                    registration = confirmed
+                    started_execution = True
                     async with asyncio.timeout(self.settings.timeout):
                         output = await registration.handler(
                             call.arguments, context
@@ -269,6 +297,21 @@ class ToolRuntime:
                 )
             except asyncio.CancelledError:
                 # 取消必须向上传播；已发出副作用的调用不能伪装成普通失败。
+                if (
+                    started_execution
+                    and registration.policy.effect is not Effect.READ_ONLY
+                ):
+                    self.outcome_unknown_on_cancel += 1
+                    log.warning(
+                        "工具执行被取消，副作用结果未知 tool=%s execution=%s",
+                        call.name,
+                        execution_id,
+                        extra={
+                            "event": "tool_cancelled_outcome_unknown",
+                            "tool": call.name,
+                            "execution_id": execution_id,
+                        },
+                    )
                 raise
             except Exception as exc:
                 log.warning(

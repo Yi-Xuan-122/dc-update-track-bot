@@ -127,6 +127,22 @@ class CheckpointCache:
             return None
         return checkpoint
 
+    def evict_until(self, target_messages: int) -> int:
+        """按 LRU 淘汰缓存，直到持有消息数不超过目标值。
+
+        统一预算不足时优先调用本方法保障活动任务。
+        """
+
+        target = max(0, target_messages)
+        self._drop_expired(self.clock())
+        removed = 0
+        while self._items and self._held_messages > target:
+            _, checkpoint = self._items.popitem(last=False)
+            self._held_messages -= checkpoint.message_count
+            self.evicted += 1
+            removed += 1
+        return removed
+
     def invalidate_channel(self, channel_id: int) -> int:
         removed: list[CheckpointKey] = []
         for key, checkpoint in self._items.items():

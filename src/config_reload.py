@@ -35,8 +35,17 @@ _L2_EXACT = frozenset({"chat.enabled", "summary.enabled"})
 
 
 def classify_key(key: str) -> ReloadLevel:
+    # 权限白名单必须即时生效，不属于 LLM 服务代际。
+    if key == "llm.allow_channels":
+        return "L1"
     if key in _L3_EXACT or key.startswith("database."):
         return "L3"
+    # MediaService 的缓存、Semaphore 与 Settings 在构造时固定。
+    if key.startswith("media."):
+        return "L3"
+    # 日志 handler、队列和聚合容量在 LoggingRuntime 构造时固定。
+    if key.startswith("logging."):
+        return "L1" if key == "logging.level" else "L3"
     if (
         key in _L2_EXACT
         or key.startswith("llm.")

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from io import BytesIO
+
 import pytest
+from PIL import Image
 
 from src.config import LLMSettings, MediaSettings
-from src.llm.media import MediaBlob, sniff_mime, validate_public_url
+from src.llm.media import MediaBlob, MediaService, sniff_mime, validate_public_url
 from src.llm.pinned import is_public_ip
 from src.llm.service import LLMService
 from src.llm.types import (
@@ -55,19 +58,43 @@ def test_sniff_mime_signatures() -> None:
     assert sniff_mime(b"not an image") is None
 
 
+def test_media_cache_replacement_does_not_double_count() -> None:
+    service = MediaService(
+        MediaSettings(cache_bytes=1000, cache_items=10),
+        client=object(),  # type: ignore[arg-type]
+    )
+    service._put(
+        "u",
+        MediaBlob(data=b"a" * 10, mime_type="image/png", source_url="u"),
+    )
+    service._put(
+        "u",
+        MediaBlob(data=b"b" * 20, mime_type="image/png", source_url="u"),
+    )
+    assert service.snapshot()["bytes"] == 20
+
+
 def test_media_blob_holds_raw_bytes() -> None:
     blob = MediaBlob(data=b"abc", mime_type="image/png", source_url="https://x")
     assert blob.data == b"abc"
     assert blob.mime_type == "image/png"
 
 
+def png_bytes() -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (1, 1)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 @pytest.mark.asyncio
 async def test_image_budget_counts_url_binary_and_tool_images() -> None:
+    image = png_bytes()
+
     class FakeMedia:
-        settings = MediaSettings(max_agent_bytes=10)
+        settings = MediaSettings(max_agent_bytes=1000)
 
         async def fetch(self, url: str) -> MediaBlob:
-            return MediaBlob(data=b"123456", mime_type="image/png", source_url=url)
+            return MediaBlob(data=image, mime_type="image/png", source_url=url)
 
     class FakeTransport:
         async def close(self) -> None:
@@ -93,7 +120,7 @@ async def test_image_budget_counts_url_binary_and_tool_images() -> None:
                             name="probe",
                             content="ok",
                             images=(
-                                ImagePart(data=b"789", mime_type="image/png"),
+                                ImagePart(data=image, mime_type="image/png"),
                             ),
                         )
                     ),
@@ -102,16 +129,19 @@ async def test_image_budget_counts_url_binary_and_tool_images() -> None:
         )
     )
     resolved = await service._resolve_images(request)
-    assert resolved.messages[0].images()[0].data == b"123456"
+    assert resolved.messages[0].images()[0].data == image
     tool_image = resolved.messages[1].parts[0]
     assert isinstance(tool_image, ToolResultPart)
-    assert tool_image.result.images[0].data == b"789"
+    assert tool_image.result.images[0].data == image
 
     request_oversized = LLMRequest(
         messages=(
             Message(
                 role=Role.USER,
-                parts=(ImagePart(data=b"12345678901", mime_type="image/png"),),
+                parts=tuple(
+                    ImagePart(data=image, mime_type="image/png")
+                    for _ in range(20)
+                ),
             ),
         )
     )

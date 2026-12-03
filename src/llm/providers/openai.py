@@ -77,7 +77,12 @@ class OpenAIProvider(BaseProvider):
     def _build_body(self, request: LLMRequest, *, stream: bool) -> dict[str, Any]:
         messages: list[dict[str, Any]] = []
         for message in request.messages:
+            if message.role is Role.SYSTEM:
+                continue
             messages.extend(self._convert_message(message))
+        system = self._system_text(request)
+        if system:
+            messages.insert(0, {"role": "system", "content": system})
         body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -103,6 +108,15 @@ class OpenAIProvider(BaseProvider):
         if request.stop_sequences:
             body["stop"] = list(request.stop_sequences)
         return self._body(request, body)
+
+    def _system_text(self, request: LLMRequest) -> str:
+        parts: list[str] = []
+        if request.system:
+            parts.append(request.system)
+        for message in request.messages:
+            if message.role is Role.SYSTEM and message.text():
+                parts.append(message.text())
+        return "\n\n".join(parts)
 
     def _convert_message(self, message: Message) -> list[dict[str, Any]]:
         if message.role is Role.SYSTEM:

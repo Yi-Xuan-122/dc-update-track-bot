@@ -34,16 +34,25 @@ def test_fingerprint_changes_with_scope() -> None:
     assert build_fingerprint(first) != build_fingerprint(second)
 
 
+def test_fingerprint_uses_event_field() -> None:
+    first = make_record()
+    second = make_record()
+    first.event = "db_timeout"
+    second.event = "mcp_timeout"
+    assert build_fingerprint(first) != build_fingerprint(second)
+
+
 def test_aggregation_first_emits_then_suppresses() -> None:
     clock = [0.0]
     buffer = AggregationBuffer(max_keys=2, interval=60.0, clock=lambda: clock[0])
     assert buffer.should_emit("a") is True
     assert buffer.should_emit("a") is False
     assert buffer.should_emit("a") is False
-    due = buffer.drain_due(10.0)
+    due = buffer.drain_due(60.0)
     assert due[0]["suppressed"] == 2
     assert due[0]["count"] == 3
-    clock[0] = 61.0
+    # 汇总后 emitted_at 更新到当前周期；下一个周期才再次放行。
+    clock[0] = 121.0
     assert buffer.should_emit("a") is True
 
 

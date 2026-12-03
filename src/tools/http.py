@@ -56,37 +56,51 @@ async def fetch_limited(
             except LLMError as exc:
                 raise FetchError(str(exc)) from exc
             try:
-                response = await client.get(current, headers=dict(headers or {}))
-            except httpx.HTTPError as exc:
-                raise FetchError(f"网络请求失败: {type(exc).__name__}") from exc
-            try:
-                if response.status_code in _REDIRECTS:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise FetchError("重定向缺少 Location")
-                    current = urljoin(current, location)
-                    continue
-                if response.status_code != 200:
-                    raise FetchError(
-                        f"HTTP 状态码: {response.status_code}",
-                        response.status_code,
-                    )
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > max_bytes:
+                async with client.stream(
+                    "GET", current, headers=dict(headers or {})
+                ) as response:
+                    if response.status_code in _REDIRECTS:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise FetchError("重定向缺少 Location")
+                        current = urljoin(current, location)
+                        continue
+                    if response.status_code != 200:
+                        raise FetchError(
+                            f"HTTP 状态码: {response.status_code}",
+                            response.status_code,
+                        )
+                    declared = _declared_length(response.headers)
+                    if declared is not None and declared > max_bytes:
                         raise FetchError("下载超过大小上限")
-                content_type = response.headers.get("content-type", "")
-                charset = response.encoding or "utf-8"
-                return FetchResult(
-                    data=bytes(data),
-                    final_url=current,
-                    content_type=content_type,
-                    charset=charset,
-                )
-            finally:
-                await response.aclose()
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(data) + len(chunk) > max_bytes:
+                            raise FetchError("下载超过大小上限")
+                        data.extend(chunk)
+                    content_type = response.headers.get("content-type", "")
+                    charset = response.encoding or "utf-8"
+                    return FetchResult(
+                        data=bytes(data),
+                        final_url=current,
+                        content_type=content_type,
+                        charset=charset,
+                    )
+            except httpx.HTTPError as exc:
+                raise FetchError(
+                    f"网络请求失败: {type(exc).__name__}"
+                ) from exc
     raise FetchError("重定向次数超过上限")
+
+
+def _declared_length(headers: Mapping[str, str]) -> int | None:
+    value = headers.get("content-length")
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
 
 
 def decode_text(result: FetchResult) -> str:

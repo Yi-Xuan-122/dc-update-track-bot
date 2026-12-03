@@ -10,10 +10,11 @@ from src.llm.types import ImagePart
 log = logging.getLogger(__name__)
 
 class DiscordTool(BaseTool):
-    def __init__(self):
+    def __init__(self, media: MediaService | None = None):
         self.bot: Optional[discord.Client] = None
         self.blacklist_storage: Dict[int, float] = {}
-        self._media: Optional[MediaService] = None
+        self._media: Optional[MediaService] = media
+        self._owns_media = media is None
 
     def _media_service(self) -> MediaService:
         if self._media is None:
@@ -21,7 +22,7 @@ class DiscordTool(BaseTool):
         return self._media
 
     async def close(self) -> None:
-        if self._media is not None:
+        if self._media is not None and self._owns_media:
             await self._media.close()
             self._media = None
 

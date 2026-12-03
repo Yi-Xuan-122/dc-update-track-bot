@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -87,46 +87,55 @@ class MediaService:
         for _ in range(4):
             validate_public_url(current)
             try:
-                response = await self._client.get(current)
+                async with self._client.stream("GET", current) as response:
+                    if response.status_code in _REDIRECTS:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise LLMError(
+                                "图片重定向缺少 Location", category="media"
+                            )
+                        current = urljoin(current, location)
+                        continue
+                    if response.status_code != 200:
+                        raise LLMError(
+                            f"图片下载失败: {response.status_code}",
+                            category="media",
+                            status=response.status_code,
+                            retryable=response.status_code == 429
+                            or response.status_code >= 500,
+                        )
+                    declared = _declared_length(response.headers)
+                    if declared is not None and declared > self.settings.max_image_bytes:
+                        raise LLMError(
+                            "图片超过单图大小上限", category="media"
+                        )
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if (
+                            len(data) + len(chunk)
+                            > self.settings.max_image_bytes
+                        ):
+                            raise LLMError(
+                                "图片超过单图大小上限", category="media"
+                            )
+                        data.extend(chunk)
+                    mime_type = sniff_mime(bytes(data))
+                    if mime_type is None or mime_type not in _ALLOWED_MIME:
+                        raise LLMError("图片格式不在白名单", category="media")
+                    validate_image_bytes(
+                        bytes(data), mime_type, self.settings.max_image_bytes
+                    )
+                    return MediaBlob(
+                        data=bytes(data),
+                        mime_type=mime_type,
+                        source_url=current,
+                    )
             except httpx.HTTPError as exc:
                 raise LLMError(
                     f"图片下载失败: {type(exc).__name__}",
                     category="media",
                     retryable=True,
                 ) from exc
-            try:
-                if response.status_code in _REDIRECTS:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise LLMError("图片重定向缺少 Location", category="media")
-                    current = urljoin(current, location)
-                    continue
-                if response.status_code != 200:
-                    raise LLMError(
-                        f"图片下载失败: {response.status_code}",
-                        category="media",
-                        status=response.status_code,
-                        retryable=response.status_code == 429
-                        or response.status_code >= 500,
-                    )
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > self.settings.max_image_bytes:
-                        raise LLMError("图片超过单图大小上限", category="media")
-                mime_type = sniff_mime(bytes(data))
-                if mime_type is None:
-                    raise LLMError("图片格式不在白名单", category="media")
-                if mime_type not in _ALLOWED_MIME:
-                    raise LLMError("图片格式不在白名单", category="media")
-                _verify_image(bytes(data), mime_type)
-                return MediaBlob(
-                    data=bytes(data),
-                    mime_type=mime_type,
-                    source_url=current,
-                )
-            finally:
-                await response.aclose()
         raise LLMError("图片重定向次数超过上限", category="media")
 
     def _get(self, url: str) -> MediaBlob | None:
@@ -146,7 +155,9 @@ class MediaService:
             return
         now = self.clock()
         self._drop_expired(now)
-        self._cache.pop(url, None)
+        existing = self._cache.pop(url, None)
+        if existing is not None:
+            self._cache_bytes -= len(existing[0].data)
         while self._cache and (
             len(self._cache) >= self.settings.cache_items
             or self._cache_bytes + len(blob.data) > self.settings.cache_bytes
@@ -218,6 +229,31 @@ def _verify_image(data: bytes, mime_type: str) -> None:
             category="media",
             retryable=False,
         ) from exc
+
+
+def validate_image_bytes(data: bytes, mime_type: str, max_bytes: int) -> str:
+    """统一的二进制图片准入：大小、签名与可解码性。
+
+    返回实际签名类型；调用方不得仅依赖外部声明的 MIME。
+    """
+
+    if len(data) > max_bytes:
+        raise LLMError("图片超过单图大小上限", category="media")
+    actual = sniff_mime(data)
+    if actual is None or actual not in _ALLOWED_MIME:
+        raise LLMError("图片格式不在白名单", category="media")
+    _verify_image(data, actual)
+    return actual
+
+
+def _declared_length(headers: Mapping[str, str]) -> int | None:
+    value = headers.get("content-length")
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
 
 
 def sniff_mime(data: bytes) -> str | None:

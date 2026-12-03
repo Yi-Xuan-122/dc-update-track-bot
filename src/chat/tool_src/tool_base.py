@@ -128,9 +128,9 @@ class ToolLexer:
         start = self.pos
         if self.text[self.pos] == '-': self.pos += 1
         
-        # 处理只有负号没有数字的情况
+        # 单独的负号不是合法数字，不得静默转换为 0。
         if self.pos >= len(self.text) or not self.text[self.pos].isdigit():
-             return 0 # 或者报错
+            raise SyntaxError(self.format_error("负号后缺少数字", self.pos))
              
         has_dot = False
         while self.pos < len(self.text):
@@ -162,7 +162,7 @@ class ToolLexer:
             else:
                 result += char
                 self.pos += 1
-        return result
+        raise SyntaxError(self.format_error("字符串未闭合", self.pos))
 
     def read_identifier(self):
         start = self.pos
@@ -201,6 +201,8 @@ class ToolParser:
             key = self.consume('STRING') 
             self.consume('EQUALS')
             value = self.parse_value()
+            if key in result["args"]:
+                raise SyntaxError(self.format_error(f"参数重复: {key}"))
             result["args"][key] = value
             
         return result

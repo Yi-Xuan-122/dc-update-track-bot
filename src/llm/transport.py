@@ -240,26 +240,50 @@ def parse_sse_block(raw: bytes) -> SSEEvent | None:
 def _status_error(
     status: int, headers: Mapping[str, str], raw_body: bytes
 ) -> LLMError:
-    text = raw_body.decode("utf-8", errors="replace")
-    safe_text = redact(text)[:2000]
+    # 只提取结构化的错误类型/代码；不回显上游正文，避免私人提示词、
+    # 对话内容或请求回显进入异常消息与日志。
+    hint = _error_hint(raw_body)
+    suffix = f" type={hint}" if hint else ""
     retry_after = _parse_retry_after(headers)
     if status in (401, 403):
-        return LLMAuthError(f"LLM 认证失败: {status} {safe_text}", status=status)
+        return LLMAuthError(f"LLM 认证失败: {status}{suffix}", status=status)
     if status == 429:
         return LLMRateLimitError(
-            f"LLM 限流: {safe_text}", retry_after=retry_after
+            f"LLM 限流: {status}{suffix}", retry_after=retry_after
         )
     if status >= 500:
         return LLMError(
-            f"LLM 服务端错误: {status} {safe_text}",
+            f"LLM 服务端错误: {status}{suffix}",
             status=status,
             retryable=True,
         )
     return LLMError(
-        f"LLM 请求失败: {status} {safe_text}",
+        f"LLM 请求失败: {status}{suffix}",
         status=status,
         retryable=False,
     )
+
+
+def _error_hint(raw_body: bytes) -> str:
+    if not raw_body:
+        return ""
+    try:
+        data = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    error = data.get("error")
+    if isinstance(error, dict):
+        for key in ("type", "code"):
+            value = error.get(key)
+            if isinstance(value, str) and value.strip():
+                return redact(value.strip())[:80]
+    for key in ("type", "code"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return redact(value.strip())[:80]
+    return ""
 
 
 def _parse_retry_after(headers: Mapping[str, str]) -> float | None:

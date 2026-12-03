@@ -5,11 +5,42 @@ import logging
 import discord
 from typing import Optional, Dict, Any, List, Callable
 from src.config import get_config
+from src.core.timeutil import convert_to_local_timezone as _convert_time
 from dataclasses import replace
 from src.llm.types import ContentPart, ImagePart, Message, Role, TextPart
 import random
 log = logging.getLogger(__name__)
 
+
+
+def convert_to_local_timezone(utc_dt: datetime.datetime) -> datetime.datetime:
+    return _convert_time(utc_dt, get_config().summary.utc_zone)
+
+
+def _is_image_attachment(attachment: Any) -> bool:
+    content_type = (getattr(attachment, "content_type", None) or "").lower()
+    if content_type:
+        return content_type.startswith("image/")
+    url = (
+        getattr(attachment, "url", None)
+        or getattr(attachment, "proxy_url", None)
+        or ""
+    )
+    normalized = url.split("?", 1)[0].lower()
+    return normalized.endswith(
+        (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif")
+    )
+
+
+def _image_attachment_urls(attachments: Any) -> List[str]:
+    urls: List[str] = []
+    for attachment in attachments or []:
+        if not _is_image_attachment(attachment):
+            continue
+        url = getattr(attachment, "url", None)
+        if url:
+            urls.append(url)
+    return urls
 
 
 def parse_user_ids(members: Optional[str]) -> Set[int]:
@@ -43,14 +74,6 @@ async def summary_prompt_callback(
         messages.append(Message(role=Role.USER, parts=tuple(parts)))
     return messages
 
-
-def convert_to_local_timezone(utc_dt: datetime.datetime) -> datetime.datetime:
-    offset_hours = get_config().summary.utc_zone
-    if utc_dt.tzinfo is None:
-        utc_dt = utc_dt.replace(tzinfo=datetime.timezone.utc)
-    target_timezone = datetime.timezone(datetime.timedelta(hours=offset_hours))
-    local_dt = utc_dt.astimezone(target_timezone)
-    return local_dt
 
 post_processing = Callable[..., Any]
 
@@ -106,7 +129,7 @@ async def parse_message_history_to_prompt(
             seen_members[author_id] = unique_name
         nickname = seen_members[author_id]
         human_text = items.content.replace("】", " ] ")
-        img_urls :List[str] = [attachment.url for attachment in items.attachments]
+        img_urls :List[str] = _image_attachment_urls(items.attachments)
         # 检查是否有 forwarding snapshots
         if hasattr(items, 'snapshots') and getattr(items, 'snapshots', None):
             for snapshot in getattr(items, 'snapshots'):
@@ -117,7 +140,7 @@ async def parse_message_history_to_prompt(
                     
                     # 提取转发消息中的附件
                 if get_config().chat.image_view and snapshot.attachments:
-                    img_urls.extend([att.url for att in snapshot.attachments])
+                    img_urls.extend(_image_attachment_urls(snapshot.attachments))
 
         current_text =f"【<display_name:\"{nickname}\"> say : \"{human_text}\" 】\n"
 

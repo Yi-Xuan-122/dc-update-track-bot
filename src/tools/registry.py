@@ -22,6 +22,7 @@ from src.tools.models import (
     ToolRunOutput,
     ToolSnapshot,
     ToolSource,
+    ToolStatus,
 )
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -216,13 +217,27 @@ def _coerce_output(value: Any) -> ToolRunOutput:
             if isinstance(raw_images, (list, tuple))
             else ()
         )
+        error = clean.get("error")
         return ToolRunOutput(
             content=json.dumps(clean, ensure_ascii=False),
             structured=clean,
+            status=(
+                ToolStatus.EXECUTION_ERROR if error else ToolStatus.SUCCESS
+            ),
+            error_code="tool_business_error" if error else None,
             images=images,
         )
     if isinstance(value, str):
-        return ToolRunOutput(content=value)
+        status = (
+            ToolStatus.EXECUTION_ERROR
+            if value.startswith(("[DiscordTool]Error:", "Error:"))
+            else ToolStatus.SUCCESS
+        )
+        return ToolRunOutput(
+            content=value,
+            status=status,
+            error_code="tool_business_error" if status is not ToolStatus.SUCCESS else None,
+        )
     return ToolRunOutput(content=str(value))
 
 

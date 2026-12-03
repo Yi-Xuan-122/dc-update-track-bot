@@ -443,6 +443,20 @@ class HistoryService:
             + len(fresh)
             > self.settings.global_held_messages
         ):
+            # 统一预算不足时先淘汰可释放的 Checkpoint，再终止活动任务。
+            target = max(
+                0,
+                self.settings.global_held_messages
+                - self._held_messages
+                - len(fresh),
+            )
+            self.checkpoints.evict_until(target)
+        if (
+            self._held_messages
+            + self.checkpoints.held_messages
+            + len(fresh)
+            > self.settings.global_held_messages
+        ):
             await self._finalize(
                 task,
                 TaskState.FAILED,
@@ -599,6 +613,15 @@ class HistoryService:
             created_at=now,
             expires_at=now + self.settings.checkpoint_ttl,
         )
+        if (
+            self.checkpoints.held_messages + len(task.collected)
+            > self.settings.global_held_messages
+        ):
+            target = max(
+                0,
+                self.settings.global_held_messages - len(task.collected),
+            )
+            self.checkpoints.evict_until(target)
         if (
             self.checkpoints.held_messages + len(task.collected)
             > self.settings.global_held_messages

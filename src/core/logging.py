@@ -125,11 +125,21 @@ class TextFormatter(logging.Formatter):
 
 
 def build_fingerprint(record: logging.LogRecord) -> str:
-    scope = getattr(record, "scope_id", None) or record.name
+    scope = (
+        getattr(record, "scope_id", None)
+        or getattr(record, "task_id", None)
+        or getattr(record, "agent_id", None)
+        or getattr(record, "lottery_id", None)
+        or record.name
+    )
+    # 业务模块普遍使用 extra["event"]；event_code 仅作为兼容。
+    event = getattr(record, "event", None) or getattr(
+        record, "event_code", None
+    )
     return "|".join(
         (
             record.name,
-            str(getattr(record, "event_code", "-")),
+            str(event or "-"),
             str(getattr(record, "error_code", "-")),
             str(scope),
         )
@@ -166,46 +176,56 @@ class AggregationBuffer:
         self.ttl = ttl
         self.clock = clock
         self._entries: dict[str, _AggregateEntry] = {}
+        self._lock = threading.Lock()
         self.overflow = 0
 
     def should_emit(self, fingerprint: str) -> bool:
         now = self.clock()
-        entry = self._entries.get(fingerprint)
-        if entry is None:
-            if len(self._entries) >= self.max_keys:
-                self.overflow += 1
+        with self._lock:
+            entry = self._entries.get(fingerprint)
+            if entry is None:
+                if len(self._entries) >= self.max_keys:
+                    self.overflow += 1
+                    return True
+                self._entries[fingerprint] = _AggregateEntry(now, now, now)
                 return True
-            self._entries[fingerprint] = _AggregateEntry(now, now, now)
+            entry.count += 1
+            entry.last_seen = now
+            if now - entry.emitted_at < self.interval:
+                entry.suppressed += 1
+                return False
+            entry.emitted_at = now
+            entry.suppressed = 0
             return True
-        entry.count += 1
-        entry.last_seen = now
-        if now - entry.emitted_at < self.interval:
-            entry.suppressed += 1
-            return False
-        entry.emitted_at = now
-        entry.suppressed = 0
-        return True
 
     def drain_due(self, now: float | None = None) -> list[dict[str, Any]]:
         current = self.clock() if now is None else now
         result: list[dict[str, Any]] = []
-        for fingerprint, entry in list(self._entries.items()):
-            if current - entry.last_seen > self.ttl:
-                del self._entries[fingerprint]
-                continue
-            if entry.suppressed == 0:
-                continue
-            result.append(
-                {
-                    "fingerprint": fingerprint,
-                    "count": entry.count,
-                    "suppressed": entry.suppressed,
-                    "first_seen_ago": round(current - entry.first_seen, 3),
-                    "last_seen_ago": round(current - entry.last_seen, 3),
-                }
-            )
-            entry.count = 0
-            entry.suppressed = 0
+        with self._lock:
+            for fingerprint, entry in list(self._entries.items()):
+                if current - entry.last_seen > self.ttl:
+                    del self._entries[fingerprint]
+                    continue
+                # 达到配置的聚合周期后才输出；后台线程的执行频率
+                # 不应决定实际汇总频率。
+                if current - entry.emitted_at < self.interval:
+                    continue
+                if entry.suppressed == 0:
+                    continue
+                result.append(
+                    {
+                        "fingerprint": fingerprint,
+                        "count": entry.count,
+                        "suppressed": entry.suppressed,
+                        "first_seen_ago": round(
+                            current - entry.first_seen, 3
+                        ),
+                        "last_seen_ago": round(current - entry.last_seen, 3),
+                    }
+                )
+                entry.emitted_at = current
+                entry.count = 0
+                entry.suppressed = 0
         return result
 
 
@@ -367,7 +387,8 @@ class LoggingRuntime:
 
     def snapshot(self) -> dict[str, Any]:
         data = self.routing.snapshot()
-        data["aggregation_keys"] = len(self.buffer._entries)
+        with self.buffer._lock:
+            data["aggregation_keys"] = len(self.buffer._entries)
         data["aggregation_overflow"] = self.buffer.overflow
         data["lost_on_shutdown"] = self.lost_on_shutdown
         return data
@@ -376,16 +397,40 @@ class LoggingRuntime:
         if not self.started:
             return
         self._stop.set()
+        deadline = time.monotonic() + self.config.flush_timeout
         if self._flusher is not None:
-            self._flusher.join(1.0)
+            self._flusher.join(max(0.0, deadline - time.monotonic()))
+        all_stopped = True
         for worker in self._workers:
-            if not worker.stop(self.config.flush_timeout):
+            remaining = max(0.0, deadline - time.monotonic())
+            if not worker.stop(remaining):
+                all_stopped = False
                 self.lost_on_shutdown += worker.source.qsize()
         root = logging.getLogger()
         root.removeHandler(self.routing)
-        for handler in self._handlers:
-            handler.flush()
-            handler.close()
-        self._handlers.clear()
+        if all_stopped:
+            self._close_handlers()
+        else:
+            # Worker 仍持有 Handler 锁或阻塞于输出 I/O 时，主线程不能
+            # 无限等待；用 daemon 线程进行有界关闭。
+            closer = threading.Thread(
+                target=self._close_handlers,
+                name="log-close",
+                daemon=True,
+            )
+            closer.start()
+            closer.join(max(0.0, deadline - time.monotonic()))
         self._workers.clear()
         self.started = False
+
+    def _close_handlers(self) -> None:
+        handlers, self._handlers = self._handlers, []
+        for handler in handlers:
+            try:
+                handler.flush()
+            except Exception:
+                continue
+            try:
+                handler.close()
+            except Exception:
+                continue

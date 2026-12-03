@@ -155,6 +155,22 @@ def test_custom_parser_reports_syntax_error() -> None:
     assert parsed.error
 
 
+def test_long_plain_reply_is_not_tool_error() -> None:
+    assert parse_custom_tool("x" * 70000) is None
+
+
+def test_custom_parser_rejects_ambiguous_arguments() -> None:
+    for text in (
+        '<custom_tool_call>name="echo", "x"=-</custom_tool_call>',
+        '<custom_tool_call>name="echo", "x"="unterminated</custom_tool_call>',
+        '<custom_tool_call>name="echo", "x"=1, "x"=2</custom_tool_call>',
+    ):
+        parsed = parse_custom_tool(text)
+        assert parsed is not None
+        assert parsed.call is None
+        assert parsed.error
+
+
 def test_tool_policy_defaults() -> None:
     policy = ToolPolicy()
     assert policy.effect.value == "READ_ONLY"

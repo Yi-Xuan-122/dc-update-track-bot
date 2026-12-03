@@ -147,3 +147,10 @@ def test_classify_key() -> None:
     # 运行中动态读取的普通参数仍为 L1。
     assert classify_key("scheduler.page_attempts") == "L1"
     assert classify_key("tools.timeout") == "L1"
+    # Media 缓存与 Semaphore 在构造时固定。
+    assert classify_key("media.cache_bytes") == "L3"
+    # 日志 handler、队列与聚合容量需要重建。
+    assert classify_key("logging.level") == "L1"
+    assert classify_key("logging.queue_capacity") == "L3"
+    # 频道白名单属于即时权限，不应触发 LLM 代际切换。
+    assert classify_key("llm.allow_channels") == "L1"

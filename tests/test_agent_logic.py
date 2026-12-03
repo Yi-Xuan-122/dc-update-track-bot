@@ -84,7 +84,7 @@ def tool_response(call_id: str = "c1") -> LLMResponse:
         text="",
         tool_calls=(call,),
         finish_reason=FinishReason.TOOL_CALLS,
-        usage=Usage(input_tokens=1),
+        usage=Usage(input_tokens=1, output_tokens=1),
         assistant=Message(role=Role.ASSISTANT, parts=(ToolCallPart(call),)),
     )
 
@@ -94,7 +94,7 @@ def text_response(text: str = "done") -> LLMResponse:
         text=text,
         tool_calls=(),
         finish_reason=FinishReason.COMPLETED,
-        usage=Usage(output_tokens=2),
+        usage=Usage(input_tokens=1, output_tokens=2),
         assistant=Message(role=Role.ASSISTANT, parts=(TextPart(text),)),
     )
 
@@ -172,8 +172,8 @@ async def test_native_tool_loop_completes() -> None:
     assert result.rounds == 2
     assert result.tool_calls == 1
     assert tools.executed == ["echo"]
-    assert result.usage.input_tokens == 1
-    assert result.usage.output_tokens == 2
+    assert result.usage.input_tokens == 2
+    assert result.usage.output_tokens == 3
 
 
 @pytest.mark.asyncio
@@ -485,3 +485,81 @@ async def test_acquisition_wait_uses_total_deadline() -> None:
         service._global.release()
     result = await task
     assert result.state is AgentState.COMPLETED
+
+
+async def test_incomplete_response_does_not_execute_tools() -> None:
+    call = ToolCall(id="c1", name="echo", arguments={})
+    response = LLMResponse(
+        text="partial",
+        tool_calls=(call,),
+        finish_reason=FinishReason.MAX_TOKENS,
+        usage=Usage(input_tokens=1, output_tokens=1),
+        assistant=Message(role=Role.ASSISTANT, parts=(ToolCallPart(call),)),
+    )
+    tools = FakeTools()
+    service = AgentService(
+        FakeLLM([response]),  # type: ignore[arg-type]
+        tools,  # type: ignore[arg-type]
+        AgentSettings(),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.FAILED
+    assert result.error_code == "blocked_or_truncated"
+    assert tools.executed == []
+
+
+async def test_global_extra_retry_budget_spans_rounds() -> None:
+    class SequenceLLM:
+        def __init__(self, items: list[Any]) -> None:
+            self.items = items
+            self.calls = 0
+
+        async def complete(
+            self, request: Any, *, attempts: int | None = None
+        ) -> LLMResponse:
+            self.calls += 1
+            item = self.items.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    from src.llm.types import LLMError
+
+    llm = SequenceLLM(
+        [
+            tool_response("c1"),
+            LLMError("temporary", retryable=True),
+            tool_response("c2"),
+            LLMError("temporary", retryable=True),
+        ]
+    )
+    tools = FakeTools()
+    service = AgentService(
+        llm,  # type: ignore[arg-type]
+        tools,  # type: ignore[arg-type]
+        AgentSettings(max_tool_rounds=4, extra_retries=1),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(Message(role=Role.USER, parts=(TextPart("go"),)),),
+            tool_mode="native",
+        ),
+        context(),
+    )
+    assert result.state is AgentState.FAILED
+    assert llm.calls == 4
+    assert tools.executed == ["echo", "echo"]
+
+
+def test_usage_added_keeps_unknown_fields() -> None:
+    first = Usage(input_tokens=1, output_tokens=None)
+    second = Usage(input_tokens=2, output_tokens=3)
+    total = first.added(second)
+    assert total.input_tokens == 3
+    assert total.output_tokens is None

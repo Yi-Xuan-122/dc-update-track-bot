@@ -201,6 +201,38 @@ class Usage:
             native=native,
         )
 
+    def added(self, other: "Usage | None") -> "Usage":
+        """跨独立请求累计 Usage。
+
+        任一字段在任一轮缺失时保持 None，不能把未知当作 0。
+        """
+
+        if other is None:
+            return self
+
+        def add(first: int | None, second: int | None) -> int | None:
+            if first is None or second is None:
+                return None
+            return first + second
+
+        native = dict(self.native)
+        native.update(dict(other.native))
+        return Usage(
+            input_tokens=add(self.input_tokens, other.input_tokens),
+            output_tokens=add(self.output_tokens, other.output_tokens),
+            reasoning_tokens=add(
+                self.reasoning_tokens, other.reasoning_tokens
+            ),
+            cache_read_tokens=add(
+                self.cache_read_tokens, other.cache_read_tokens
+            ),
+            cache_write_tokens=add(
+                self.cache_write_tokens, other.cache_write_tokens
+            ),
+            total_tokens=add(self.total_tokens, other.total_tokens),
+            native=native,
+        )
+
 
 @dataclass(frozen=True)
 class LLMRequest:

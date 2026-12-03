@@ -118,3 +118,17 @@ def test_context_is_part_of_key() -> None:
     first = make_key(context="chat")
     second = make_key(context="summary")
     assert first != second
+
+
+def test_evict_until_releases_lru_for_active_tasks() -> None:
+    cache = CheckpointCache(
+        max_items=4, max_messages=100, ttl=10, clock=lambda: 0.0
+    )
+    cache.put(make_checkpoint(make_key(channel_id=1), count=3))
+    cache.put(make_checkpoint(make_key(channel_id=2), count=3))
+    assert cache.held_messages == 6
+    removed = cache.evict_until(3)
+    assert removed == 1
+    assert cache.held_messages == 3
+    assert cache.peek(make_key(channel_id=1)) is None
+    assert cache.peek(make_key(channel_id=2)) is not None
