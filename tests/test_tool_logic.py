@@ -164,6 +164,7 @@ def test_custom_parser_rejects_ambiguous_arguments() -> None:
         '<custom_tool_call>name="echo", "x"=-</custom_tool_call>',
         '<custom_tool_call>name="echo", "x"="unterminated</custom_tool_call>',
         '<custom_tool_call>name="echo", "x"=1, "x"=2</custom_tool_call>',
+        '<custom_tool_call>name="echo", "x"="a\\q"</custom_tool_call>',
     ):
         parsed = parse_custom_tool(text)
         assert parsed is not None

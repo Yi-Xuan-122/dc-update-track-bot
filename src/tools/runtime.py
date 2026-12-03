@@ -8,13 +8,14 @@ import json
 import logging
 import time
 import uuid
+from dataclasses import replace
 from typing import Any, Awaitable, Callable, Mapping
 
 from src.chat.tool_src.custom_tool.DiscordTool import DiscordTool
 from src.chat.tool_src.custom_tool.WebPageContextTool import WebPageContextTool
 from src.chat.tool_src.custom_tool.searxng import SearxngTool
 from src.config import AppConfig, MCPSettings, ToolSettings, get_config, read_text
-from src.llm.media import MediaService
+from src.llm.media import MediaService, validate_image_bytes
 from src.llm.types import ToolCall
 from src.mcp.client import MCPClientError
 from src.mcp.manager import MCPManager, MCPToolSpec
@@ -48,9 +49,11 @@ class ToolRuntime:
         owns_discord_tool: bool = True,
         authorization_checker: AuthorizationChecker | None = None,
         media: MediaService | None = None,
+        max_image_bytes: int = 10 * 1024 * 1024,
     ) -> None:
         self.settings = tool_settings
         self.mcp_settings = mcp_settings
+        self.max_image_bytes = max_image_bytes
         self.registry = ToolRegistry(
             schema_max_bytes=tool_settings.schema_max_bytes,
             schema_max_depth=tool_settings.schema_max_depth,
@@ -63,6 +66,7 @@ class ToolRuntime:
         self._semaphore = asyncio.Semaphore(tool_settings.global_concurrency)
         self._pending = 0
         self.outcome_unknown_on_cancel = 0
+        self._cancelled_started: set[str] = set()
         self._started = False
 
     def set_bot(self, bot: Any) -> None:
@@ -230,6 +234,7 @@ class ToolRuntime:
                 content=validation,
             )
         execution_id = uuid.uuid4().hex
+        self._cancelled_started.discard(call.id)
         if not self._enter_pending():
             return _failure(
                 call, ToolStatus.LIMIT_EXCEEDED, "tool_pending_limit", started
@@ -302,6 +307,7 @@ class ToolRuntime:
                     and registration.policy.effect is not Effect.READ_ONLY
                 ):
                     self.outcome_unknown_on_cancel += 1
+                    self._cancelled_started.add(call.id)
                     log.warning(
                         "工具执行被取消，副作用结果未知 tool=%s execution=%s",
                         call.name,
@@ -335,6 +341,9 @@ class ToolRuntime:
             content, truncated = _truncate(
                 output.content or "", self.settings.text_result_max_bytes
             )
+            images, rejected = self._admit_images(output.images)
+            if rejected:
+                content += "\n[images rejected: " + ", ".join(rejected) + "]"
             return ToolResultRecord(
                 call_id=call.id,
                 name=call.name,
@@ -345,7 +354,7 @@ class ToolRuntime:
                 duration_ms=int((time.monotonic() - started) * 1000),
                 truncated=truncated,
                 execution_id=execution_id,
-                images=output.images,
+                images=images,
                 provider_id=call.provider_id,
             )
         finally:
@@ -383,6 +392,41 @@ class ToolRuntime:
     def _leave_pending(self) -> None:
         self._pending = max(0, self._pending - 1)
 
+    def _admit_images(
+        self, images: tuple[Any, ...]
+    ) -> tuple[tuple[Any, ...], list[str]]:
+        """工具结果进入 Agent 所有前完成图片准入。"""
+
+        valid: list[Any] = []
+        rejected: list[str] = []
+        for image in images:
+            if getattr(image, "data", None) is None:
+                rejected.append("url")
+                continue
+            try:
+                actual = validate_image_bytes(
+                    image.data,
+                    image.mime_type,
+                    self.max_image_bytes,
+                )
+            except Exception:
+                rejected.append("invalid")
+                continue
+            valid.append(
+                replace(image, mime_type=actual)
+                if actual != image.mime_type
+                else image
+            )
+        return tuple(valid), rejected
+
+    def consume_cancelled_started(self, call_id: str) -> bool:
+        """返回并在取消后消费“已开始执行”的标记。"""
+
+        if call_id in self._cancelled_started:
+            self._cancelled_started.discard(call_id)
+            return True
+        return False
+
     def _on_mcp_state(self, server_id: str, state: Any) -> None:
         if self.on_mcp_state is None:
             return
@@ -399,6 +443,7 @@ class ToolRuntime:
                 _server_id: str = server_id,
                 _tool_name: str = spec.name,
                 _effect: Effect = spec.policy.effect,
+                _version: str = spec.version,
             ) -> ToolRunOutput:
                 if self.mcp is None:
                     raise MCPClientError("MCP 管理器不可用")
@@ -408,6 +453,7 @@ class ToolRuntime:
                         _tool_name,
                         dict(arguments),
                         effect=_effect,
+                        expected_version=_version,
                     )
                 except MCPClientError as exc:
                     status = (

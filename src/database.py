@@ -73,6 +73,27 @@ class Database:
                     extra={"event": "db_pool_ready", "category": "runtime"},
                 )
                 return
+            except asyncio.CancelledError:
+                # CancelledError 不属于普通 Exception；外部取消时仍须
+                # 停止候选池并尽量回收连接。
+                if pool is not None:
+                    try:
+                        pool.close()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(
+                            pool.wait_closed(), timeout=1.0
+                        )
+                    except (Exception, asyncio.CancelledError):
+                        log.warning(
+                            "取消时候选连接池未能完成关闭",
+                            extra={
+                                "event": "db_candidate_cancel_close_incomplete",
+                                "category": "runtime",
+                            },
+                        )
+                raise
             except Exception as exc:  # 连接失败需要重试并保留最后一次原因
                 last_error = exc
                 if pool is not None:
@@ -162,6 +183,8 @@ async def _close_candidate_pool(pool: aiomysql.Pool) -> None:
         await asyncio.wait_for(pool.wait_closed(), timeout=5.0)
     except Exception:
         log.warning(
-            "候选连接池等待关闭失败",
+            "候选连接池等待关闭失败 size=%s freesize=%s",
+            getattr(pool, "size", "?"),
+            getattr(pool, "freesize", "?"),
             extra={"event": "db_candidate_wait_failed", "category": "runtime"},
         )

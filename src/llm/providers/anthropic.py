@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import re
 from typing import Any, AsyncIterator, Mapping
 
 from src.config import LLMSettings
@@ -272,8 +273,12 @@ class AnthropicProvider(BaseProvider):
         blocks: dict[int, dict[str, Any]],
     ) -> list[LLMDelta]:
         if event_name == "error":
-            message = (data.get("error") or {}).get("message", "Anthropic 流式错误")
-            raise LLMError(str(message), retryable=False)
+            error = data.get("error") or {}
+            token = _safe_error_token(error) if isinstance(error, dict) else ""
+            detail = f" type={token}" if token else ""
+            raise LLMError(
+                f"Anthropic 流式错误{detail}", retryable=False
+            )
         if event_name == "message_start":
             usage = _anthropic_usage((data.get("message") or {}).get("usage"))
             return [LLMDelta(usage=usage)] if usage.native else []
@@ -380,6 +385,19 @@ class AnthropicProvider(BaseProvider):
             finish = _anthropic_finish(delta.get("stop_reason"), False)
             return [LLMDelta(finish_reason=finish, usage=usage)]
         return []
+
+
+_SAFE_ERROR_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,80}")
+
+
+def _safe_error_token(error: Mapping[str, Any]) -> str:
+    for key in ("type", "code"):
+        value = error.get(key)
+        if isinstance(value, str) and _SAFE_ERROR_TOKEN.fullmatch(
+            value.strip()
+        ):
+            return value.strip()
+    return ""
 
 
 def _decode_event(event: SSEEvent) -> dict[str, Any]:

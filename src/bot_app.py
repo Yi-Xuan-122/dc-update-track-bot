@@ -72,6 +72,7 @@ class MyBot(commands.Bot):
             config.mcp,
             authorization_checker=self._check_tool_authorization,
             media=self.media,
+            max_image_bytes=config.media.max_image_bytes,
         )
         self.db_pool = None
         self.thread_creation_queue: asyncio.Queue[discord.Thread] = asyncio.Queue(
@@ -225,6 +226,7 @@ class MyBot(commands.Bot):
                     owns_discord_tool=False,
                     authorization_checker=self._check_tool_authorization,
                     media=self.media,
+                    max_image_bytes=candidate.media.max_image_bytes,
                 )
                 await new_tools.start(self, candidate)
                 if new_tools.mcp is not None:
@@ -261,12 +263,16 @@ class MyBot(commands.Bot):
     async def _apply_l2(self, prepared: Any) -> None:
         if self._retiring:
             raise ConfigError("上一代服务尚未释放，拒绝新的 L2 切换")
+        previous_config = self.config
         new_chat, new_summary, old_tools, target_tools = await self._prepare_l2(
             prepared
         )
-        old_chat = await self._detach_cog("LLM_Chat")
-        old_summary = await self._detach_cog("summarizerCog")
+        old_chat: Any = None
+        old_summary: Any = None
+        tools_switched = False
         try:
+            old_chat = await self._detach_cog("LLM_Chat")
+            old_summary = await self._detach_cog("summarizerCog")
             if new_summary is not None:
                 result = self.add_cog(new_summary)
                 if inspect.isawaitable(result):
@@ -275,7 +281,30 @@ class MyBot(commands.Bot):
                 result = self.add_cog(new_chat)
                 if inspect.isawaitable(result):
                     await result
+            if target_tools is not old_tools:
+                old_tools.release_discord_tool()
+                target_tools.claim_discord_tool()
+                target_tools.on_mcp_state = self._on_mcp_state
+                self.tools = target_tools
+                tools_switched = True
+            # 先应用设置，成功后才发布配置；apply_settings 失败时
+            # 已替换的 Cog 与 ToolRuntime 仍可回滚。
+            self.apply_settings(prepared.candidate)
+            publish(prepared)
+            self.config = prepared.candidate
         except Exception:
+            self.tools = old_tools
+            if tools_switched:
+                target_tools.release_discord_tool()
+                old_tools.claim_discord_tool()
+                target_tools.on_mcp_state = None
+            try:
+                self.apply_settings(previous_config)
+            except Exception:
+                log.exception(
+                    "L2 配置回滚失败",
+                    extra={"event": "config_l2_rollback_failed"},
+                )
             await self._remove_cog_if_loaded("summarizerCog")
             await self._remove_cog_if_loaded("LLM_Chat")
             if old_summary is not None:
@@ -293,14 +322,6 @@ class MyBot(commands.Bot):
             if target_tools is not old_tools:
                 await target_tools.close()
             raise
-        publish(prepared)
-        self.config = prepared.candidate
-        if target_tools is not old_tools:
-            old_tools.release_discord_tool()
-            target_tools.claim_discord_tool()
-            target_tools.on_mcp_state = self._on_mcp_state
-            self.tools = target_tools
-        self.apply_settings(self.config)
         self._schedule_retire(
             old_chat, old_tools if target_tools is not old_tools else None
         )

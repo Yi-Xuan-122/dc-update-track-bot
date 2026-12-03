@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import dataclass
 from typing import Mapping
 from urllib.parse import urljoin
@@ -50,42 +52,53 @@ async def fetch_limited(
         http2=False,
     ) as client:
         current = url
+        deadline = time.monotonic() + timeout
         for _ in range(max_redirects + 1):
             try:
                 validate_public_url(current)
             except LLMError as exc:
                 raise FetchError(str(exc)) from exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FetchError("下载超过总时限")
             try:
-                async with client.stream(
-                    "GET", current, headers=dict(headers or {})
-                ) as response:
-                    if response.status_code in _REDIRECTS:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise FetchError("重定向缺少 Location")
-                        current = urljoin(current, location)
-                        continue
-                    if response.status_code != 200:
-                        raise FetchError(
-                            f"HTTP 状态码: {response.status_code}",
-                            response.status_code,
-                        )
-                    declared = _declared_length(response.headers)
-                    if declared is not None and declared > max_bytes:
-                        raise FetchError("下载超过大小上限")
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(data) + len(chunk) > max_bytes:
+                async with asyncio.timeout(remaining):
+                    async with client.stream(
+                        "GET", current, headers=dict(headers or {})
+                    ) as response:
+                        if response.status_code in _REDIRECTS:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise FetchError("重定向缺少 Location")
+                            current = urljoin(current, location)
+                            continue
+                        if response.status_code != 200:
+                            raise FetchError(
+                                f"HTTP 状态码: {response.status_code}",
+                                response.status_code,
+                            )
+                        declared = _declared_length(response.headers)
+                        if declared is not None and declared > max_bytes:
                             raise FetchError("下载超过大小上限")
-                        data.extend(chunk)
-                    content_type = response.headers.get("content-type", "")
-                    charset = response.encoding or "utf-8"
-                    return FetchResult(
-                        data=bytes(data),
-                        final_url=current,
-                        content_type=content_type,
-                        charset=charset,
-                    )
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes(
+                            chunk_size=64 * 1024
+                        ):
+                            if len(data) + len(chunk) > max_bytes:
+                                raise FetchError("下载超过大小上限")
+                            data.extend(chunk)
+                        content_type = response.headers.get(
+                            "content-type", ""
+                        )
+                        charset = response.encoding or "utf-8"
+                        return FetchResult(
+                            data=bytes(data),
+                            final_url=current,
+                            content_type=content_type,
+                            charset=charset,
+                        )
+            except TimeoutError as exc:
+                raise FetchError("下载超过总时限") from exc
             except httpx.HTTPError as exc:
                 raise FetchError(
                     f"网络请求失败: {type(exc).__name__}"

@@ -153,6 +153,7 @@ class _AggregateEntry:
     emitted_at: float
     count: int = 1
     suppressed: int = 0
+    pending: bool = False
 
 
 class AggregationBuffer:
@@ -194,8 +195,10 @@ class AggregationBuffer:
             if now - entry.emitted_at < self.interval:
                 entry.suppressed += 1
                 return False
+            # 周期到期时保留上一周期的抑制计数，等待 drain_due 汇总；
+            # 不能在这里清空，否则后台线程稍晚到达会丢失统计。
+            entry.pending = True
             entry.emitted_at = now
-            entry.suppressed = 0
             return True
 
     def drain_due(self, now: float | None = None) -> list[dict[str, Any]]:
@@ -208,9 +211,9 @@ class AggregationBuffer:
                     continue
                 # 达到配置的聚合周期后才输出；后台线程的执行频率
                 # 不应决定实际汇总频率。
-                if current - entry.emitted_at < self.interval:
+                if not entry.pending and current - entry.emitted_at < self.interval:
                     continue
-                if entry.suppressed == 0:
+                if entry.suppressed == 0 and not entry.pending:
                     continue
                 result.append(
                     {
@@ -224,6 +227,7 @@ class AggregationBuffer:
                     }
                 )
                 entry.emitted_at = current
+                entry.pending = False
                 entry.count = 0
                 entry.suppressed = 0
         return result
@@ -400,26 +404,21 @@ class LoggingRuntime:
         deadline = time.monotonic() + self.config.flush_timeout
         if self._flusher is not None:
             self._flusher.join(max(0.0, deadline - time.monotonic()))
-        all_stopped = True
         for worker in self._workers:
             remaining = max(0.0, deadline - time.monotonic())
             if not worker.stop(remaining):
-                all_stopped = False
                 self.lost_on_shutdown += worker.source.qsize()
         root = logging.getLogger()
         root.removeHandler(self.routing)
-        if all_stopped:
-            self._close_handlers()
-        else:
-            # Worker 仍持有 Handler 锁或阻塞于输出 I/O 时，主线程不能
-            # 无限等待；用 daemon 线程进行有界关闭。
-            closer = threading.Thread(
-                target=self._close_handlers,
-                name="log-close",
-                daemon=True,
-            )
-            closer.start()
-            closer.join(max(0.0, deadline - time.monotonic()))
+        # 无论 Worker 是否全部退出，Handler 的 flush/close 都可能在
+        # 磁盘或输出设备上阻塞；统一交给 daemon 线程并有界等待。
+        closer = threading.Thread(
+            target=self._close_handlers,
+            name="log-close",
+            daemon=True,
+        )
+        closer.start()
+        closer.join(max(0.0, deadline - time.monotonic()))
         self._workers.clear()
         self.started = False
 

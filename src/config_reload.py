@@ -25,10 +25,13 @@ _L3_EXACT = frozenset(
         "scheduler.checkpoint_ttl",
         "scheduler.checkpoint_max_items",
         "scheduler.checkpoint_max_messages",
+        "scheduler.global_held_messages",
         "tools.global_concurrency",
         "tools.pending_tasks",
         "tools.schema_max_bytes",
         "tools.schema_max_depth",
+        # 新帖通知队列在 MyBot 构造时固定 maxsize。
+        "track.new_thread_queue_size",
     }
 )
 _L2_EXACT = frozenset({"chat.enabled", "summary.enabled"})

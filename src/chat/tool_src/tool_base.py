@@ -153,8 +153,15 @@ class ToolLexer:
                 next_char = self.text[self.pos+1]
                 if next_char == '"': result += '"'
                 elif next_char == 'n': result += '\n'
+                elif next_char == 't': result += '\t'
+                elif next_char == 'r': result += '\r'
                 elif next_char == '\\': result += '\\'
-                else: result += next_char
+                else:
+                    raise SyntaxError(
+                        self.format_error(
+                            f"不支持的转义 \\{next_char}", self.pos
+                        )
+                    )
                 self.pos += 2
             elif char == '"':
                 self.pos += 1

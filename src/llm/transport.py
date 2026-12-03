@@ -9,12 +9,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Mapping
 
 import httpx
 
-from src.core.redaction import redact
 from src.llm.types import (
     LLMAuthError,
     LLMError,
@@ -277,13 +277,18 @@ def _error_hint(raw_body: bytes) -> str:
     if isinstance(error, dict):
         for key in ("type", "code"):
             value = error.get(key)
-            if isinstance(value, str) and value.strip():
-                return redact(value.strip())[:80]
+            if isinstance(value, str) and _SAFE_ERROR_TOKEN.fullmatch(
+                value.strip()
+            ):
+                return value.strip()
     for key in ("type", "code"):
         value = data.get(key)
-        if isinstance(value, str) and value.strip():
-            return redact(value.strip())[:80]
+        if isinstance(value, str) and _SAFE_ERROR_TOKEN.fullmatch(value.strip()):
+            return value.strip()
     return ""
+
+
+_SAFE_ERROR_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
 
 def _parse_retry_after(headers: Mapping[str, str]) -> float | None:

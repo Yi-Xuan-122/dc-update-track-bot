@@ -84,52 +84,77 @@ class MediaService:
 
     async def _download(self, url: str) -> MediaBlob:
         current = url
+        deadline = time.monotonic() + self.settings.timeout
         for _ in range(4):
             validate_public_url(current)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LLMError(
+                    "图片下载超过总时限",
+                    category="media",
+                    retryable=True,
+                )
             try:
-                async with self._client.stream("GET", current) as response:
-                    if response.status_code in _REDIRECTS:
-                        location = response.headers.get("location")
-                        if not location:
+                async with asyncio.timeout(remaining):
+                    async with self._client.stream("GET", current) as response:
+                        if response.status_code in _REDIRECTS:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise LLMError(
+                                    "图片重定向缺少 Location",
+                                    category="media",
+                                )
+                            current = urljoin(current, location)
+                            continue
+                        if response.status_code != 200:
                             raise LLMError(
-                                "图片重定向缺少 Location", category="media"
+                                f"图片下载失败: {response.status_code}",
+                                category="media",
+                                status=response.status_code,
+                                retryable=response.status_code == 429
+                                or response.status_code >= 500,
                             )
-                        current = urljoin(current, location)
-                        continue
-                    if response.status_code != 200:
-                        raise LLMError(
-                            f"图片下载失败: {response.status_code}",
-                            category="media",
-                            status=response.status_code,
-                            retryable=response.status_code == 429
-                            or response.status_code >= 500,
-                        )
-                    declared = _declared_length(response.headers)
-                    if declared is not None and declared > self.settings.max_image_bytes:
-                        raise LLMError(
-                            "图片超过单图大小上限", category="media"
-                        )
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
+                        declared = _declared_length(response.headers)
                         if (
-                            len(data) + len(chunk)
-                            > self.settings.max_image_bytes
+                            declared is not None
+                            and declared > self.settings.max_image_bytes
                         ):
                             raise LLMError(
                                 "图片超过单图大小上限", category="media"
                             )
-                        data.extend(chunk)
-                    mime_type = sniff_mime(bytes(data))
-                    if mime_type is None or mime_type not in _ALLOWED_MIME:
-                        raise LLMError("图片格式不在白名单", category="media")
-                    validate_image_bytes(
-                        bytes(data), mime_type, self.settings.max_image_bytes
-                    )
-                    return MediaBlob(
-                        data=bytes(data),
-                        mime_type=mime_type,
-                        source_url=current,
-                    )
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes(
+                            chunk_size=64 * 1024
+                        ):
+                            if (
+                                len(data) + len(chunk)
+                                > self.settings.max_image_bytes
+                            ):
+                                raise LLMError(
+                                    "图片超过单图大小上限", category="media"
+                                )
+                            data.extend(chunk)
+                        mime_type = sniff_mime(bytes(data))
+                        if mime_type is None or mime_type not in _ALLOWED_MIME:
+                            raise LLMError(
+                                "图片格式不在白名单", category="media"
+                            )
+                        validate_image_bytes(
+                            bytes(data),
+                            mime_type,
+                            self.settings.max_image_bytes,
+                        )
+                        return MediaBlob(
+                            data=bytes(data),
+                            mime_type=mime_type,
+                            source_url=current,
+                        )
+            except TimeoutError as exc:
+                raise LLMError(
+                    "图片下载超过总时限",
+                    category="media",
+                    retryable=True,
+                ) from exc
             except httpx.HTTPError as exc:
                 raise LLMError(
                     f"图片下载失败: {type(exc).__name__}",

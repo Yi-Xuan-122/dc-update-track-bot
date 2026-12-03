@@ -50,6 +50,7 @@ class MCPServerRuntime:
     tools: tuple[MCPToolSpec, ...] = ()
     task: asyncio.Task[None] | None = None
     backoff: float = 0.0
+    generation: int = 0
     semaphore: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(8)
     )
@@ -107,6 +108,7 @@ class MCPManager:
                 ) as session:
                     runtime.session = session
                     await self._set_state(runtime, MCPServerState.DISCOVERING)
+                    runtime.generation += 1
                     specs = await self._discover(runtime, session)
                     runtime.tools = specs
                     await self._set_state(runtime, MCPServerState.READY)
@@ -118,6 +120,7 @@ class MCPManager:
                         await asyncio.sleep(self.settings.discovery_interval)
                         if self._stop.is_set():
                             break
+                        runtime.generation += 1
                         specs = await self._discover(runtime, session)
                         runtime.tools = specs
                         await self._notify(runtime)
@@ -188,7 +191,7 @@ class MCPManager:
                     description=tool.description or tool.name,
                     input_schema=schema,
                     policy=policy,
-                    version=_version(tool),
+                    version=_version(tool, policy, runtime.generation),
                 )
             )
             if len(specs) >= self.settings.max_tools_per_server:
@@ -220,14 +223,32 @@ class MCPManager:
         arguments: dict[str, Any],
         *,
         effect: Effect | None = None,
+        expected_version: str | None = None,
     ) -> MCPCallOutput:
         runtime = self._runtimes.get(server_id)
-        if runtime is None or runtime.state is not MCPServerState.READY:
-            raise MCPClientError("MCP Server 不可用")
-        session = runtime.session
-        if session is None:
-            raise MCPClientError("MCP 会话不可用")
+        if runtime is None:
+            raise MCPClientError("MCP Server 不存在")
         async with runtime.semaphore:
+            # 等待 Server 并发配额期间可能发生重连、工具发现更新或
+            # 状态变化；获得执行权后必须重新确认当前会话与工具身份。
+            if runtime.state is not MCPServerState.READY:
+                raise MCPClientError("MCP Server 不可用", retryable=True)
+            if expected_version is not None:
+                current = next(
+                    (
+                        spec
+                        for spec in runtime.tools
+                        if spec.name == tool_name
+                    ),
+                    None,
+                )
+                if current is None or current.version != expected_version:
+                    raise MCPClientError(
+                        "MCP 工具定义已变化", permanent=True
+                    )
+            session = runtime.session
+            if session is None:
+                raise MCPClientError("MCP 会话不可用", retryable=True)
             return await session.call_tool(
                 tool_name, arguments, effect=effect
             )
@@ -298,12 +319,20 @@ def _policy(config: MCPServerConfig, tool_name: str) -> ToolPolicy:
     )
 
 
-def _version(tool: Tool) -> str:
+def _version(tool: Tool, policy: ToolPolicy, generation: int) -> str:
     payload = json.dumps(
         {
             "name": tool.name,
             "description": tool.description,
             "inputSchema": tool.input_schema,
+            "generation": generation,
+            "authority": policy.authority.value,
+            "effect": policy.effect.value,
+            "allowed_in_dm": policy.allowed_in_dm,
+            "requires_admin": policy.requires_admin,
+            "required_permissions": list(policy.required_permissions),
+            "concurrent_safe": policy.concurrent_safe,
+            "enabled": policy.enabled,
         },
         ensure_ascii=False,
         sort_keys=True,

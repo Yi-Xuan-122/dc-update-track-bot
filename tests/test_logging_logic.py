@@ -42,6 +42,22 @@ def test_fingerprint_uses_event_field() -> None:
     assert build_fingerprint(first) != build_fingerprint(second)
 
 
+def test_aggregation_period_boundary_keeps_suppressed_counts() -> None:
+    clock = [0.0]
+    buffer = AggregationBuffer(
+        max_keys=4, interval=60.0, clock=lambda: clock[0]
+    )
+    assert buffer.should_emit("a") is True
+    clock[0] = 1.0
+    assert buffer.should_emit("a") is False
+    clock[0] = 60.0
+    # 新错误先于后台 drain 到达，不能清空上一周期计数。
+    assert buffer.should_emit("a") is True
+    due = buffer.drain_due(61.0)
+    assert due[0]["suppressed"] == 1
+    assert due[0]["count"] == 3
+
+
 def test_aggregation_first_emits_then_suppresses() -> None:
     clock = [0.0]
     buffer = AggregationBuffer(max_keys=2, interval=60.0, clock=lambda: clock[0])

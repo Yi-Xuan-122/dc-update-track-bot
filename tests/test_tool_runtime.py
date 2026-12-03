@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from src.config import MCPSettings, ToolSettings
-from src.llm.types import ToolCall
+from src.llm.types import ImagePart, ToolCall
 from src.tools.models import (
     Authority,
     Effect,
@@ -142,3 +142,24 @@ def test_snapshot_for_matches_visible_subset() -> None:
     snapshot = runtime.snapshot_for(visible)
     assert snapshot.names == frozenset({visible[0].name})
     assert all(name in snapshot.names for name, _ in snapshot.versions)
+
+
+@pytest.mark.asyncio
+async def test_tool_images_are_admitted_before_record() -> None:
+    runtime = ToolRuntime(
+        ToolSettings(), MCPSettings(), max_image_bytes=32
+    )
+
+    async def handler(arguments, context):
+        return ToolRunOutput(
+            content="ok",
+            images=(ImagePart(data=b"not-an-image", mime_type="image/png"),),
+        )
+
+    _register(runtime, handler)
+    result = await runtime.execute(
+        ToolCall(id="c1", name="probe", arguments={}), _context()
+    )
+    assert result.status is ToolStatus.SUCCESS
+    assert result.images == ()
+    assert "images rejected" in result.content

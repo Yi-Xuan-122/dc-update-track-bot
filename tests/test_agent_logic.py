@@ -232,7 +232,14 @@ async def test_native_safe_readonly_tools_may_run_concurrently() -> None:
 
 
 @pytest.mark.asyncio
-async def test_request_attempts_and_extra_retries_are_independent() -> None:
+async def test_request_attempts_and_extra_retries_are_independent(
+    monkeypatch,
+) -> None:
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("src.agent.service.asyncio.sleep", no_sleep)
+
     class FailingLLM(FakeLLM):
         def __init__(self) -> None:
             super().__init__([])
@@ -258,7 +265,7 @@ async def test_request_attempts_and_extra_retries_are_independent() -> None:
         context(),
     )
     assert result.state is AgentState.FAILED
-    assert llm.attempt_values == [3, 3, 3]
+    assert llm.attempt_values == [1, 1, 1, 1, 1]
 
 
 @pytest.mark.asyncio
@@ -514,7 +521,12 @@ async def test_incomplete_response_does_not_execute_tools() -> None:
     assert tools.executed == []
 
 
-async def test_global_extra_retry_budget_spans_rounds() -> None:
+async def test_global_extra_retry_budget_spans_rounds(monkeypatch) -> None:
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("src.agent.service.asyncio.sleep", no_sleep)
+
     class SequenceLLM:
         def __init__(self, items: list[Any]) -> None:
             self.items = items
@@ -535,7 +547,11 @@ async def test_global_extra_retry_budget_spans_rounds() -> None:
         [
             tool_response("c1"),
             LLMError("temporary", retryable=True),
+            LLMError("temporary", retryable=True),
+            LLMError("temporary", retryable=True),
             tool_response("c2"),
+            LLMError("temporary", retryable=True),
+            LLMError("temporary", retryable=True),
             LLMError("temporary", retryable=True),
         ]
     )
@@ -553,7 +569,7 @@ async def test_global_extra_retry_budget_spans_rounds() -> None:
         context(),
     )
     assert result.state is AgentState.FAILED
-    assert llm.calls == 4
+    assert llm.calls == 8
     assert tools.executed == ["echo", "echo"]
 
 

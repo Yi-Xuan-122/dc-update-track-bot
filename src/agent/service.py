@@ -425,7 +425,11 @@ class AgentService:
             async with asyncio.timeout(remaining):
                 return await self.tools.execute(call, context, snapshot)
         except TimeoutError:
-            # 外层总时限到达；执行可能已经开始，按副作用分类给出结果。
+            # 外层总时限到达；查询 ToolRuntime 是否已经进入 handler。
+            consume = getattr(self.tools, "consume_cancelled_started", None)
+            started = bool(consume(call.id)) if consume is not None else False
+            if not started:
+                return _not_started_record(call)
             return _deadline_record(call, self._tool_is_read_only(call.name))
 
     def _tool_is_read_only(self, name: str) -> bool:
@@ -479,28 +483,36 @@ class AgentService:
         deadline: float,
         budget: "_RetryBudget",
     ) -> LLMResponse:
+        base_attempts = max(1, self.settings.attempts)
+        used_in_request = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AgentError("Agent 总时限已到", code="agent_timeout")
+            used_in_request += 1
             try:
                 async with asyncio.timeout(
                     min(remaining, self.settings.request_timeout)
                 ):
-                    # Provider 请求自身最多 attempts 次；外层只计量整个
-                    # Agent 共享的额外重试预算。
-                    return await self.llm.complete(
-                        request, attempts=self.settings.attempts
-                    )
+                    # Provider 内部不再重试；由 Agent 统一计量实际请求
+                    # 次数，避免 attempts × extra_retries 放大。
+                    return await self.llm.complete(request, attempts=1)
             except asyncio.CancelledError:
                 raise
             except TimeoutError as exc:
                 raise AgentError("Agent 请求超时", code="agent_timeout") from exc
             except LLMError as exc:
-                if not exc.retryable or budget.remaining <= 0:
+                if not exc.retryable:
                     raise
-                budget.remaining -= 1
-                used = self.settings.extra_retries - budget.remaining
+                if used_in_request >= base_attempts:
+                    if budget.remaining <= 0:
+                        raise
+                    budget.remaining -= 1
+                    used = base_attempts + (
+                        self.settings.extra_retries - budget.remaining
+                    )
+                else:
+                    used = used_in_request
                 delay = min(2 ** (used - 1), 30.0)
                 remaining = deadline - time.monotonic()
                 if remaining <= delay:
