@@ -18,6 +18,7 @@ from src.track.rules import (
     TrackError,
     UpdateCommit,
     normalize_update_type,
+    safe_sql_error,
 )
 
 log = logging.getLogger(__name__)
@@ -113,6 +114,31 @@ WHERE ts.user_id = %s AND ts.has_new_update = TRUE AND (
     (ts.subscribe_release = TRUE AND t.last_update_type = 'release') OR
     (ts.subscribe_test = TRUE AND t.last_update_type = 'test')
 )
+"""
+
+_PERMISSION_COLUMNS = (
+    "thread_permission_group_1",
+    "thread_permission_group_2",
+    "thread_permission_group_3",
+    "thread_permission_group_4",
+)
+
+_PERMISSION_SELECT_FOR_UPDATE = """
+SELECT guild_id, author_id,
+       thread_permission_group_1, thread_permission_group_2,
+       thread_permission_group_3, thread_permission_group_4
+FROM managed_threads
+WHERE thread_id = %s
+FOR UPDATE
+"""
+
+_PERMISSION_WRITE_ALL = """
+UPDATE managed_threads
+SET thread_permission_group_1 = %s,
+    thread_permission_group_2 = %s,
+    thread_permission_group_3 = %s,
+    thread_permission_group_4 = %s
+WHERE thread_id = %s
 """
 
 _COUNT_AUTHOR_UPDATES = """
@@ -291,3 +317,115 @@ async def fetch_feed_state(
             await cursor.execute(_SELECT_FEED_STATE, (thread_id,))
             row = await cursor.fetchone()
     return dict(row) if row else None
+
+
+async def _load_permissions_for_update(
+    cursor: Any, thread_id: int, guild_id: int, operator_id: int
+) -> tuple[int, list[int | None]]:
+    """在持有行锁的事务内读取权限组，并复核帖子归属与操作者。"""
+
+    await cursor.execute(_PERMISSION_SELECT_FOR_UPDATE, (thread_id,))
+    row = await cursor.fetchone()
+    if row is None:
+        raise TrackError("feed_missing")
+    stored_guild_id = int(row[0]) if row[0] else 0
+    author_id = int(row[1]) if row[1] else 0
+    if guild_id and stored_guild_id != guild_id:
+        raise TrackError("feed_missing")
+    if author_id != operator_id:
+        raise TrackError("no_permission")
+    permissions = [int(value) if value else None for value in row[2:6]]
+    return author_id, permissions
+
+
+def _compact_permissions(values: list[int | None]) -> list[int | None]:
+    """剔除空位并补齐四列，保持界面中的连续编号。"""
+
+    permissions = [int(value) for value in values if value]
+    return permissions[:4] + [None] * (4 - min(len(permissions), 4))
+
+
+async def _rollback_quietly(conn: Any) -> None:
+    try:
+        await conn.rollback()
+    except Exception as err:
+        log.warning("权限组事务回滚失败 error=%s", safe_sql_error(err))
+
+
+async def add_thread_permission(
+    pool: aiomysql.pool.Pool,
+    thread_id: int,
+    guild_id: int,
+    operator_id: int,
+    target_id: int,
+) -> int:
+    """在短事务内占用数据库最新的第一个空位，返回槽位序号（1-4）。
+
+    调用方持有的界面快照不参与写入，避免旧界面覆盖其他修改。
+    """
+
+    if not target_id:
+        raise TrackError("invalid_user_id")
+    async with pool.acquire() as conn:
+        committed = False
+        try:
+            await conn.begin()
+            async with conn.cursor() as cursor:
+                author_id, permissions = await _load_permissions_for_update(
+                    cursor, thread_id, guild_id, operator_id
+                )
+                if target_id == author_id or target_id in permissions:
+                    raise TrackError("permission_duplicate")
+                if None not in permissions:
+                    raise TrackError("permission_full")
+                slot_index = permissions.index(None)
+                column = _PERMISSION_COLUMNS[slot_index]
+                await cursor.execute(
+                    f"UPDATE managed_threads SET {column} = %s "
+                    "WHERE thread_id = %s",
+                    (target_id, thread_id),
+                )
+            await conn.commit()
+            committed = True
+        finally:
+            if not committed:
+                await _rollback_quietly(conn)
+    return slot_index + 1
+
+
+async def remove_thread_permission(
+    pool: aiomysql.pool.Pool,
+    thread_id: int,
+    guild_id: int,
+    operator_id: int,
+    target_id: int,
+) -> None:
+    """按目标用户与最新数据库状态移除权限组成员。
+
+    同一事务内读取四列后仅移除目标用户并重新排列，其他成员的
+    并发修改不会被界面快照覆盖。
+    """
+
+    if not target_id:
+        raise TrackError("invalid_user_id")
+    async with pool.acquire() as conn:
+        committed = False
+        try:
+            await conn.begin()
+            async with conn.cursor() as cursor:
+                _, permissions = await _load_permissions_for_update(
+                    cursor, thread_id, guild_id, operator_id
+                )
+                if target_id not in permissions:
+                    raise TrackError("permission_missing")
+                remaining = _compact_permissions(
+                    [value for value in permissions if value != target_id]
+                )
+                await cursor.execute(
+                    _PERMISSION_WRITE_ALL, (*remaining, thread_id)
+                )
+            await conn.commit()
+            committed = True
+        finally:
+            if not committed:
+                await _rollback_quietly(conn)

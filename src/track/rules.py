@@ -22,6 +22,9 @@ _ERROR_TEXTS = {
     "feed_missing": "这个帖子没有开启更新推流功能，请先使用 /创建更新推流 指令。",
     "no_permission": "你不是帖子作者，也不在权限组内，无法发送更新推流。",
     "invalid_user_id": "无法获取用户信息。",
+    "permission_duplicate": "该用户已经是帖主或已在权限组中。",
+    "permission_full": "权限组已满（4/4），无法添加新成员。",
+    "permission_missing": "该用户已不在权限组中，请刷新后重试。",
     "database": "数据库操作失败，请稍后再试。",
 }
 

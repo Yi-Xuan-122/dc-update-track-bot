@@ -5,9 +5,11 @@ import aiomysql
 from src.track.db import check_and_create_user
 from src.track.rules import TrackError, error_text, safe_sql_error
 from src.track.service import (
+    add_thread_permission,
     count_managed_items,
     count_update_notifications,
     ensure_feed,
+    remove_thread_permission,
     set_track_new_thread,
 )
 from src.config import get_utc8_now_str
@@ -36,12 +38,6 @@ def _thread_and_guild(interaction: discord.Interaction) -> tuple[int | None, int
     return channel.id, guild.id if guild is not None else 0
 
 
-_PERMISSION_COLUMNS = (
-    "thread_permission_group_1",
-    "thread_permission_group_2",
-    "thread_permission_group_3",
-    "thread_permission_group_4",
-)
 # --- 创建更新推流UI ---
 class SubscriptionView(ui.View):
     def __init__(self):
@@ -924,45 +920,42 @@ class AddPermissionModal(discord.ui.Modal, title="添加权限用户"):
             return
         await interaction.response.defer(thinking=True, ephemeral=True)
 
-        current_permissions = await self.parent_view.fetch_permissions()
-        
-        if target_id == self.parent_view.author_id or target_id in current_permissions:
-            await interaction.followup.send("❌ 该用户已经是帖主或已在权限组中。", ephemeral=True)
-            return
-
         try:
-            first_empty_slot = current_permissions.index(None)
-            slot_to_update = _PERMISSION_COLUMNS[first_empty_slot]
-
-            async with self.parent_view.bot.db_pool.acquire() as conn:
-                async with conn.cursor() as cursor:
-                    await cursor.execute(
-                        f"UPDATE managed_threads SET {slot_to_update} = %s WHERE thread_id = %s",
-                        (target_id, self.parent_view.thread_id)
-                    )
-                await conn.commit()
-
-            await interaction.followup.send(f"✅ 成功将 `{target_id}` 添加到权限组。", ephemeral=True)
-            await self.parent_view.update_view(interaction, use_followup=True)
-
-        except ValueError:
-            await interaction.followup.send("❌ 权限组已满(4/4),无法添加新成员。", ephemeral=True)
+            await add_thread_permission(
+                self.parent_view.bot.db_pool,
+                self.parent_view.thread_id,
+                self.parent_view.guild_id,
+                interaction.user.id,
+                target_id,
+            )
+        except TrackError as err:
+            await interaction.followup.send(
+                f"❌ {error_text(err.code)}", ephemeral=True
+            )
+            return
         except Exception as e:
             log.error("AddPermissionModal 数据库错误 error=%s", safe_sql_error(e))
             await interaction.followup.send(
                 f"❌ {error_text('database')}", ephemeral=True
             )
+            return
+
+        await interaction.followup.send(
+            f"✅ 成功将 `{target_id}` 添加到权限组。", ephemeral=True
+        )
+        await self.parent_view.update_view(interaction, use_followup=True)
 
 # --- 帖子的权限组管理UI ---
 class PermissionManageView(discord.ui.View):
-    def __init__ (self,bot,thread_id:int,author_id:int,initial_permissions:list[int|None]):
+    def __init__ (self,bot,thread_id:int,guild_id:int,author_id:int,initial_permissions:list[int|None]):
         super().__init__(timeout=None)
 
         self.bot = bot
         self.thread_id = thread_id
-        self.author_id = author_id  
+        self.guild_id = guild_id
+        self.author_id = author_id
         self.current_permissions = initial_permissions
-        self.selected_slot_to_remove = None
+        self.selected_user_to_remove: int | None = None
         self.remove_button = self.create_remove_button()
         self.select_menu = self.create_select_menu()
         self.add_item(self.create_add_button())
@@ -971,13 +964,18 @@ class PermissionManageView(discord.ui.View):
 
     async def update_view(self,interaction:discord.Interaction,use_followup:bool = False):
         self.current_permissions = await self.fetch_permissions()
+        if (
+            self.selected_user_to_remove is not None
+            and self.selected_user_to_remove not in self.current_permissions
+        ):
+            self.selected_user_to_remove = None
         self.select_menu.options = self._create_select_options()
         self.select_menu.disabled = not any(self.current_permissions)
-        self.remove_button.disabled = self.selected_slot_to_remove is None
-        if self.selected_slot_to_remove is None:
+        self.remove_button.disabled = self.selected_user_to_remove is None
+        if self.selected_user_to_remove is None:
             self.select_menu.placeholder = "选择一个要移除的目标..."
         else:
-            display_uid = int(self.selected_slot_to_remove) + 1
+            display_uid = self.current_permissions.index(self.selected_user_to_remove) + 2
             self.select_menu.placeholder = f"已选中【UID：{display_uid}】"
         embed = self.create_embed()
         if use_followup:
@@ -1029,7 +1027,7 @@ class PermissionManageView(discord.ui.View):
                         discord.SelectOption(
                             label=f"UID {i + 2}: {user_id}",
                             description="选择以移除此用户",
-                            value=str(i + 1)  # value 存储的是 group_1, group_2... 的数字
+                            value=str(user_id)
                         )
                     )
             if not options:
@@ -1056,7 +1054,11 @@ class PermissionManageView(discord.ui.View):
                 if selected_value == "placeholder_empty":
                     await interaction.response.defer()
                     return
-                self.selected_slot_to_remove = selected_value
+                try:
+                    self.selected_user_to_remove = int(selected_value)
+                except ValueError:
+                    await interaction.response.defer()
+                    return
                 await self.update_view(interaction, use_followup=False)
             select = discord.ui.Select(
                 placeholder="选择一个要移除的目标...",
@@ -1068,39 +1070,38 @@ class PermissionManageView(discord.ui.View):
 
     def create_remove_button(self) -> discord.ui.Button:
             async def remove_callback(interaction: discord.Interaction):
-                if not self.selected_slot_to_remove:
+                target_id = self.selected_user_to_remove
+                if target_id is None:
                     await interaction.response.send_message("❌ 你没有选择任何目标。", ephemeral=True)
                     return
 
                 await interaction.response.defer()
 
-                slot_to_remove_index = int(self.selected_slot_to_remove) - 1
-                new_permissions: list[int | None] = [p for i, p in enumerate(self.current_permissions) if i != slot_to_remove_index and p is not None]
-                while len(new_permissions) < 4:
-                    new_permissions.append(None)
                 try:
-                    async with self.bot.db_pool.acquire() as conn:
-                        async with conn.cursor() as cursor:
-                            await cursor.execute(
-                                """UPDATE managed_threads SET 
-                                thread_permission_group_1 = %s,
-                                thread_permission_group_2 = %s,
-                                thread_permission_group_3 = %s,
-                                thread_permission_group_4 = %s
-                                WHERE thread_id = %s""",
-                                (*new_permissions, self.thread_id)
-                            )
-                        await conn.commit()
-                    
-                    # 重置选择状态
-                    self.selected_slot_to_remove = None
-                    await self.update_view(interaction,use_followup=True)
-
+                    await remove_thread_permission(
+                        self.bot.db_pool,
+                        self.thread_id,
+                        self.guild_id,
+                        interaction.user.id,
+                        target_id,
+                    )
+                except TrackError as err:
+                    await interaction.followup.send(
+                        f"❌ {error_text(err.code)}", ephemeral=True
+                    )
+                    self.selected_user_to_remove = None
+                    await self.update_view(interaction, use_followup=True)
+                    return
                 except Exception as e:
                     log.error("remove_callback 数据库错误 error=%s", safe_sql_error(e))
                     await interaction.followup.send(
                         f"❌ {error_text('database')}", ephemeral=True
                     )
+                    return
+
+                # 重置选择状态
+                self.selected_user_to_remove = None
+                await self.update_view(interaction,use_followup=True)
 
             button = discord.ui.Button(label="移除", style=discord.ButtonStyle.red, emoji="📤", disabled=True)
             button.callback = remove_callback

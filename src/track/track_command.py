@@ -397,24 +397,51 @@ async def update_feed(interaction: discord.Interaction, update_type: app_command
                 total_users,
                 type(err).__name__,
             )
-            await response_message.edit(
-                embed=_notification_failure_embed(
-                    bot, update_text_template, processed_users, total_users,
-                    "无法发送提及通知，请检查机器人权限。",
+            try:
+                await response_message.edit(
+                    embed=_notification_failure_embed(
+                        bot, update_text_template, processed_users, total_users,
+                        "无法发送提及通知，请检查机器人权限。",
+                    )
                 )
-            )
+            except Exception as display_err:
+                log.warning(
+                    "通知失败展示更新失败 thread_id=%s processed=%s total=%s error=%s",
+                    thread.id,
+                    processed_users,
+                    total_users,
+                    type(display_err).__name__,
+                )
             return
 
         processed_users += len(batch)
         update_embed.set_footer(text=f"运行状态：正在通知 {processed_users}/{total_users}|{get_utc8_now_str()}")
-        await response_message.edit(embed=update_embed)
+        try:
+            await response_message.edit(embed=update_embed)
+        except Exception as err:
+            log.warning(
+                "进度展示更新失败 thread_id=%s processed=%s total=%s error=%s",
+                thread.id,
+                processed_users,
+                total_users,
+                type(err).__name__,
+            )
 
         if mention_delay > 0:
             await asyncio.sleep(mention_delay)
 
     final_embed = discord.Embed(title=bot.UPDATE_TITLE, description=update_text_template, color=discord.Color.green())
     final_embed.set_footer(text=f"运行状态：✅已通知 {processed_users}/{total_users} | {get_utc8_now_str()}")
-    await response_message.edit(embed=final_embed)
+    try:
+        await response_message.edit(embed=final_embed)
+    except Exception as err:
+        log.warning(
+            "最终通知展示更新失败 thread_id=%s processed=%s total=%s error=%s",
+            thread.id,
+            processed_users,
+            total_users,
+            type(err).__name__,
+        )
 
 
 
@@ -454,6 +481,12 @@ async def manage_permission(interaction: discord.Interaction):
     view = PermissionManageView(
         bot=bot,
         thread_id=thread_channel.id,
+        guild_id=int(
+            state["guild_id"]
+            or interaction.guild_id
+            or getattr(thread_channel, "guild_id", 0)
+            or 0
+        ),
         author_id=state["author_id"],
         initial_permissions=[
             state["thread_permission_group_1"],
