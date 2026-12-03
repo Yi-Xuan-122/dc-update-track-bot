@@ -335,6 +335,32 @@ async def test_list_lotteries_filters_inaccessible_channels() -> None:
     assert [event.lottery_id for event in events] == [1]
 
 
+async def test_list_lotteries_reads_requested_page_offset() -> None:
+    seen: list[tuple[int, int]] = []
+    target = make_event(lottery_id=301, channel_id=20)
+
+    class Repository:
+        async def list_lotteries(
+            self, _statuses: Any, limit: int, offset: int, **_kwargs: Any
+        ) -> list[LotteryEvent]:
+            seen.append((limit, offset))
+            return [target]
+
+    service = make_service(Repository())
+    events = await service.list_lotteries(
+        [LotteryLifecycle.FINISHED],
+        99,
+        False,
+        guild_id=10,
+        limit=10,
+        offset=300,
+        can_access_channel=lambda _channel_id: True,
+    )
+
+    assert seen == [(10, 300)]
+    assert [event.lottery_id for event in events] == [301]
+
+
 async def test_query_denies_inaccessible_channel() -> None:
     event = make_event(lifecycle=LotteryLifecycle.FINISHED, channel_id=21)
 

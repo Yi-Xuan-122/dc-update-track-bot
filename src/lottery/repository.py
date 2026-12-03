@@ -47,7 +47,6 @@ DRAW_DELIVERY_TYPES = (
     DeliveryType.CREATOR_SUMMARY.value,
 )
 
-MAX_DRAW_ENTRIES = 100_000
 
 _EVENT_COLUMNS = (
     # 事务读取与 DTO 共用的字段集合。任何事务依赖的字段都必须在此列出，
@@ -1016,13 +1015,11 @@ class LotteryRepository:
                 """
                 SELECT user_id, answered_correct FROM lottery_entries
                 WHERE lottery_id = %s AND answered_correct = TRUE
-                ORDER BY entry_id LIMIT %s
+                ORDER BY entry_id
                 """,
-                (lottery_id, MAX_DRAW_ENTRIES + 1),
+                (lottery_id,),
             )
             entry_rows = await cursor.fetchall()
-        if len(entry_rows) > MAX_DRAW_ENTRIES:
-            raise LotteryConflict("参与人数超过单场开奖可处理上限。")
         return DrawInputs(
             event=LotteryEvent.from_row(row),
             prizes=tuple(

@@ -29,7 +29,7 @@ from src.llm.types import (
     Usage,
 )
 
-_DEFAULT_MAX_TOKENS = 4096
+_DEFAULT_MAX_TOKENS = 16384
 
 
 class AnthropicProvider(BaseProvider):
@@ -45,7 +45,6 @@ class AnthropicProvider(BaseProvider):
                 "system",
                 "tools",
                 "stream",
-                "max_tokens",
                 "temperature",
                 "stop_sequences",
             }

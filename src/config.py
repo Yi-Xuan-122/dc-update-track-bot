@@ -186,13 +186,6 @@ class LoggingSettings:
 
 
 @dataclass(frozen=True)
-class HealthSettings:
-    file_path: str = "/tmp/dcbot-health.json"
-    interval: float = 10.0
-    alert_channel_id: int | None = None
-
-
-@dataclass(frozen=True)
 class SchedulerSettings:
     history_max_inflight: int = 128
     history_max_per_user: int = 8
@@ -260,7 +253,6 @@ class AppConfig:
     lottery: LotterySettings = field(default_factory=LotterySettings)
     mcp: MCPSettings = field(default_factory=MCPSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
-    health: HealthSettings = field(default_factory=HealthSettings)
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
     media: MediaSettings = field(default_factory=MediaSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
@@ -282,7 +274,6 @@ class AppConfig:
             "lottery",
             "mcp",
             "logging",
-            "health",
             "scheduler",
             "media",
             "tools",
@@ -371,7 +362,6 @@ _KNOWN_KEYS = frozenset(
         "LOG_QUEUE_CAPACITY", "LOG_CRITICAL_QUEUE_CAPACITY",
         "LOG_RECORD_MAX_BYTES", "LOG_FLUSH_TIMEOUT",
         "LOG_AGGREGATION_INTERVAL", "LOG_AGGREGATION_MAX_KEYS",
-        "HEALTH_FILE_PATH", "HEALTH_INTERVAL", "ALERT_CHANNEL_ID",
         "HISTORY_MAX_INFLIGHT", "HISTORY_MAX_PER_USER", "HISTORY_MAX_PER_CHANNEL",
         "HISTORY_WORKERS", "HISTORY_PAGE_SIZE", "HISTORY_CHANNEL_RATE",
         "HISTORY_CHANNEL_WINDOW", "HISTORY_PAGE_ATTEMPTS",
@@ -931,18 +921,6 @@ def _build_logging(raw: Mapping[str, str]) -> LoggingSettings:
     )
 
 
-def _build_health(raw: Mapping[str, str]) -> HealthSettings:
-    return HealthSettings(
-        file_path=_clean_text(_get(raw, "HEALTH_FILE_PATH", "/tmp/dcbot-health.json")),
-        interval=_parse_float(
-            _get(raw, "HEALTH_INTERVAL"), "HEALTH_INTERVAL", 10.0, 1.0, 300.0
-        ),
-        alert_channel_id=_parse_optional_int(
-            _get(raw, "ALERT_CHANNEL_ID"), "ALERT_CHANNEL_ID"
-        ),
-    )
-
-
 def _build_scheduler(raw: Mapping[str, str]) -> SchedulerSettings:
     return SchedulerSettings(
         history_max_inflight=_parse_int(
@@ -1202,7 +1180,6 @@ def load_config(
         lottery=_build_lottery(raw),
         mcp=_build_mcp(raw),
         logging=_build_logging(raw),
-        health=_build_health(raw),
         scheduler=_build_scheduler(raw),
         media=_build_media(raw),
         tools=_build_tools(raw),

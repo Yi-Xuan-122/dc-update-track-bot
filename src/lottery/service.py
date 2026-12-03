@@ -80,9 +80,6 @@ RANDOM_API_URL = (
 
 MAX_PRIZES = 100
 DELIVERY_CHUNK_LIMIT = 1800
-# 列表按有界批次读取后再做频道权限过滤，不为了填满一页无限扫描。
-LIST_SCAN_LIMIT = 200
-LIST_BATCH_SIZE = 50
 # Discord SelectOption 的 label/value 上限为 100；Embed field 上限为 1024。
 QUIZ_OPTION_MAX_LENGTH = 100
 QUIZ_QUESTION_MAX_LENGTH = 1000
@@ -1372,37 +1369,27 @@ class LotteryService:
             return ()
         page_size = max(1, min(limit, 50))
         page_offset = max(0, offset)
-        page_end = page_offset + page_size
         creator_id = None if is_admin else requester_id
         public_statuses: Sequence[LotteryLifecycle] | None = (
             None if is_admin else tuple(PUBLIC_LOTTERY_STATES)
         )
+        # 分页偏移直接下推给仓储，单次只读取当前页大小的有界窗口。
+        # 该窗口约束单次扫描工作量，不限制用户通过后续分页访问的数据总量。
+        batch = await self.repository.list_lotteries(
+            statuses,
+            page_size,
+            page_offset,
+            guild_id=guild_id,
+            creator_id=creator_id,
+            public_statuses=public_statuses,
+        )
         accepted: list[LotteryEvent] = []
-        scan_offset = 0
-        batch_size = max(1, min(LIST_BATCH_SIZE, page_end))
-        # 读取到 page_end 条可见记录或达到扫描上限即停止，不无限补页。
-        while scan_offset < LIST_SCAN_LIMIT and len(accepted) < page_end:
-            batch = await self.repository.list_lotteries(
-                statuses,
-                batch_size,
-                scan_offset,
-                guild_id=guild_id,
-                creator_id=creator_id,
-                public_statuses=public_statuses,
-            )
-            if not batch:
-                break
-            scan_offset += len(batch)
-            for event in batch:
-                if await self._can_access_event(
-                    event, requester_id, is_admin, guild_id, can_access_channel
-                ):
-                    accepted.append(event)
-                    if len(accepted) >= page_end:
-                        break
-            if len(batch) < batch_size:
-                break
-        return tuple(accepted[page_offset:page_end])
+        for event in batch:
+            if await self._can_access_event(
+                event, requester_id, is_admin, guild_id, can_access_channel
+            ):
+                accepted.append(event)
+        return tuple(accepted)
 
     @staticmethod
     def format_draw_time(value: datetime.datetime) -> str:

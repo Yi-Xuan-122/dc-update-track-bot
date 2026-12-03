@@ -822,8 +822,8 @@ async def test_isolate_only_expired_entry_publication() -> None:
         "updated_at": datetime.datetime(2026, 4, 1, 3, 59, 30),
     }
     cursor = EntryPublicationCursor(event_row, [old_record, new_record])
-    repository = LotteryRepository(  # type: ignore[arg-type]
-        FakeDatabase(cursor)
+    repository = LotteryRepository(
+        FakeDatabase(cursor)  # type: ignore[arg-type]
     )
 
     isolated = await repository.isolate_stale_entry_publication(
