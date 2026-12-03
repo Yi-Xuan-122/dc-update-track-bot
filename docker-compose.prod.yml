@@ -1,0 +1,56 @@
+# 生产部署栈。与开发用的 docker-compose.yml 相互独立，避免开发覆盖项混入。
+# 启动: docker compose -f docker-compose.prod.yml up -d --build
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: discord_bot_app
+    restart: unless-stopped
+    # 日志 Handler 可能在不可中断的 OS I/O 上阻塞；应用层已完成有界关闭，
+    # 最终由容器停止期限强制结束进程。
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    volumes:
+      # 私有提示词、mcp.json 与 runtime.env 由运维挂载，不写入镜像。
+      - ./config:/app/config:ro
+      - bot_logs:/var/log/dcbot
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - bot_network
+
+  db:
+    image: mysql:8.0
+    container_name: discord_bot_db
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - MYSQL_DATABASE=${MYSQL_DATABASE}
+    # 生产环境不向宿主机发布数据库端口。
+    volumes:
+      - db_data:/var/lib/mysql
+    networks:
+      - bot_network
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    command:
+      # aiomysql 的底层驱动在本仓库未安装 cryptography，继续使用原生密码插件。
+      - --default-authentication-plugin=mysql_native_password
+      # 默认时区为 UTC+8，与业务时间字段一致。
+      - --default-time-zone=+08:00
+
+networks:
+  bot_network:
+    driver: bridge
+
+volumes:
+  db_data:
+  bot_logs:

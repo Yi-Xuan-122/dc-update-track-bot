@@ -1,7 +1,11 @@
--r requirements.txt
-ruff>=0.17.6
-pyright>=1.1.414
-pytest>=9.2.0
-pytest-asyncio>=1.5.0
-pip-audit>=2.7.0
-vulture>=2.11
+# 开发依赖复用同一套生产锁定集合，避免开发与生产安装不同版本。
+-r requirements.lock
+
+# 以下版本与本仓库 I-07 验证时实际安装并通过检查的版本一致。
+ruff==0.17.6
+pyright==1.1.414
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pip-audit==2.10.1
+vulture==2.16
+packaging==26.4

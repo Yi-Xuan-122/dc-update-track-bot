@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Mapping
 
@@ -430,14 +430,3 @@ class ToolCallAccumulator:
                 )
             )
         return tuple(calls)
-
-
-def merge_consecutive(messages: list[Message], role: Role) -> None:
-    """合并相邻同角色消息，供 Anthropic 等要求交替角色的协议使用。"""
-    if not messages or messages[-1].role is not role:
-        return
-    if len(messages) < 2 or messages[-2].role is not role:
-        return
-    previous = messages[-2]
-    messages[-2] = replace(previous, parts=previous.parts + messages[-1].parts)
-    messages.pop()

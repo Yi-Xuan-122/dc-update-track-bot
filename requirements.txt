@@ -1,12 +1,33 @@
+# 生产直接依赖声明。
+# 修改后执行 python scripts/lock_requirements.py 重新生成 requirements.lock。
+# 部署安装使用 requirements.lock；本文件用于人工审阅与重新锁定。
+
+# Discord 协议客户端；aiohttp 由它自身引入。
 discord.py>=2.6.4
+
+# 读取 .env 与 config/runtime.env。
 python-dotenv>=1.0.0
+
+# MySQL 异步驱动，底层连接由 PyMySQL 提供。
 aiomysql>=0.3.2
+
+# LLM 请求、工具 HTTP 请求与图片下载共用 httpx。
 httpx>=0.28.1
+
+# MCP SDK 2.3.0 的传输层使用 httpx2；src/mcp/client.py 也直接引用。
 httpx2>=2.17.1
+
+# /bot 运行状态 查询 CPU 与内存。
 psutil>=7.2.2
+
+# WebPageContextTool 的网页正文抽取。
 trafilatura>=2.0.0
 
+# 官方 MCP SDK；精确版本避免工具 Schema 与传输行为漂移。
 mcp==2.3.0
+
+# 工具参数 JSON Schema 校验。
 jsonschema==4.26.0
 
+# 图片格式、尺寸与解码校验。
 Pillow>=11.0.0

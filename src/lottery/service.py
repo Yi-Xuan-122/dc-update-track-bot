@@ -134,10 +134,6 @@ async def fetch_random_number(min_value: int, max_value: int) -> int:
     return value
 
 
-def fetch_pseudo_random(min_value: int, max_value: int) -> int:
-    return random.randint(min_value, max_value)
-
-
 def shuffle_options(options: Sequence[str]) -> list[str]:
     options_copy = list(options)
     random.shuffle(options_copy)

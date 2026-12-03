@@ -560,22 +560,6 @@ async def _ensure_delivery_columns(cursor: Any) -> None:
         )
 
 
-async def ensure_schema_migrations_table(pool: aiomysql.Pool) -> None:
-    """供不启用 Track 的测试或工具调用，不读取业务数据。"""
-
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    migration_key VARCHAR(100) NOT NULL PRIMARY KEY,
-                    applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-                );
-                """
-            )
-        await conn.commit()
-
-
 def migration_steps() -> Sequence[str]:
     """返回迁移步骤标识，供运维核对；顺序固定。"""
 

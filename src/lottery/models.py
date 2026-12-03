@@ -21,10 +21,6 @@ class LotteryConfigError(ValueError):
     """抽奖配置或业务前置条件不合法。"""
 
 
-class LotteryStateError(LotteryConfigError):
-    """非法的抽奖生命周期转换。"""
-
-
 class LotteryLifecycle(str, Enum):
     PREVIEW = "preview"
     PUBLISHING = "publishing"
@@ -35,10 +31,6 @@ class LotteryLifecycle(str, Enum):
     FINISHED = "finished"
     CANCELLED = "cancelled"
     ERROR = "error"
-
-
-# 旧代码通过 LotteryStatus 读取状态；保留同名别名，避免两套状态值。
-LotteryStatus = LotteryLifecycle
 
 
 class DrawOutcome(str, Enum):
@@ -104,15 +96,6 @@ class LegacyDisposition(str, Enum):
     ISOLATE = "isolate"
 
 
-DELIVERY_TERMINAL_STATES = frozenset(
-    {
-        DeliveryTaskState.SENT,
-        DeliveryTaskState.FAILED,
-        DeliveryTaskState.UNKNOWN,
-        DeliveryTaskState.SKIPPED,
-    }
-)
-
 DELIVERY_ACTIVE_STATES = frozenset(
     {
         DeliveryTaskState.PENDING,
@@ -177,17 +160,6 @@ def can_transition(
     current_state = LotteryLifecycle(current)
     target_state = LotteryLifecycle(target)
     return target_state in LOTTERY_LIFECYCLE_TRANSITIONS[current_state]
-
-
-def ensure_transition(
-    current: LotteryLifecycle | str,
-    target: LotteryLifecycle | str,
-) -> None:
-    if not can_transition(current, target):
-        raise LotteryStateError(
-            f"不允许从 {LotteryLifecycle(current).value} 切换到 "
-            f"{LotteryLifecycle(target).value}"
-        )
 
 
 def _as_utc8(value: datetime.datetime) -> datetime.datetime:
@@ -410,24 +382,6 @@ def normalize_lottery_time(draw_time: datetime.datetime) -> datetime.datetime:
 
 def format_lottery_draw_time(draw_time: datetime.datetime) -> str:
     return _as_utc8(draw_time).strftime("%Y-%m-%d %H:%M UTC+8")
-
-
-def build_draw_time_preview_text(
-    draw_type: DrawTimeType | str,
-    draw_time: datetime.datetime,
-    draw_duration_minutes: int | None,
-) -> str:
-    draw_type_value = (
-        draw_type.value if isinstance(draw_type, DrawTimeType) else str(draw_type)
-    )
-    if draw_type_value == DrawTimeType.DURATION.value:
-        if draw_duration_minutes:
-            return (
-                "以第一次执行 /lottery 开始 的时间为准，"
-                f"{draw_duration_minutes} 分钟后开奖"
-            )
-        return "以第一次执行 /lottery 开始 的时间为准开奖"
-    return format_lottery_draw_time(draw_time)
 
 
 def parse_draw_time(

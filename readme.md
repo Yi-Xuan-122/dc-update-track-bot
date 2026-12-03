@@ -75,14 +75,40 @@
       - **【新】** 新帖子追踪相关的设置 (`TRACK_NEW_THREAD_...`)
       - 数据库密码等。
 
+5.  **配置提示词文件**
+    - `config/` 下的提示词文件不进入仓库，需要从 `config/examples/` 复制。
+    - Chat 启用时至少需要 `config/chat_prompt.txt`。
+    - `TOOL_CALL_MODE=custom` 时还需要 `config/chat_custom_1.txt`、
+      `config/chat_custom_2.txt` 与 `config/custom_tool_prompt.txt`。
+    - Summary 启用时需要 `config/summary_prompt.txt`。
+    - MCP 启用时需要 `config/mcp.json`。
+
+    ```bash
+    mkdir -p config
+    cp config/examples/chat_prompt.txt.example config/chat_prompt.txt
+    cp config/examples/summary_prompt.txt.example config/summary_prompt.txt
+    cp config/examples/runtime.env.example config/runtime.env
+
+    # 仅 TOOL_CALL_MODE=custom 时需要
+    cp config/examples/chat_custom_1.txt.example config/chat_custom_1.txt
+    cp config/examples/chat_custom_2.txt.example config/chat_custom_2.txt
+    cp config/examples/custom_tool_prompt.txt.example config/custom_tool_prompt.txt
+    ```
+
+    提示词文件会整段作为 system 消息发送，不能写入 `#` 注释行。
+    各文件的作用、使用时机与模式对应关系见
+    [配置与提示词文件](docs/configuration.md)。
+
 ### 运行机器人
 
 1.  **启动服务**
-    在你的项目根目录下，运行以下命令来构建并启动机器人和数据库容器：
+    开发环境直接使用根目录的 `docker-compose.yml`，它会把源码挂载到容器内：
     ```bash
-    docker-compose up -d --build
+    docker compose up -d --build
     ```
     Docker Compose 会自动拉取 MySQL 镜像，构建机器人镜像，并创建持久化数据卷。
+    开发镜像安装 `requirements-dev.txt`，其中通过 `-r requirements.lock`
+    复用同一套生产版本。
 
 2.  **查看日志**
     如果你想查看机器人的实时输出或排查问题，可以使用以下命令：
@@ -99,6 +125,18 @@
     使用 `-v` 选项会删除数据库数据卷，请谨慎操作：`docker-compose down -v`。
     日志输出设备阻塞时，应用会在配置的 `flush_timeout` 后放弃等待；
     容器由 `stop_grace_period: 30s` 强制结束，避免进程无限期停留。
+
+### 生产部署
+
+生产环境使用独立栈，不挂载源码，数据库端口不发布到宿主机：
+
+```bash
+cp .env.example .env
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+生产镜像只安装 `requirements.lock` 中的精确版本。
+升级、备份、回滚与排查步骤见 [docs/deployment.md](docs/deployment.md)。
 
 ## 🏛️ 核心架构升级 (新版)
 
@@ -124,6 +162,14 @@
 代码中的数据库表结构使用了 `ON DELETE CASCADE` 级联删除。此功能虽然方便，但也存在风险：当一个核心记录被删除时（例如一个用户或一个帖子被从数据库中移除），所有相关的订阅记录也会被自动删除。请确保你了解其工作方式，并定期备份你的数据库。
 
 ---
+
+## 📚 工程文档
+
+- [配置与提示词文件](docs/configuration.md)
+- [依赖审计与锁定](docs/dependency-audit.md)
+- [最终死代码审查](docs/dead-code-review.md)
+- [生产部署说明](docs/deployment.md)
+- [I-07 工程化报告](docs/I07_ENGINEERING_REPORT.md)
 
 ## 许可证 (License)
 

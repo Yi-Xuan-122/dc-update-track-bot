@@ -44,15 +44,6 @@ class AppError(Exception):
         self.code = code or self.default_code
         self.context = dict(context or {})
 
-    def to_safe_dict(self) -> dict[str, Any]:
-        return {
-            "code": self.code,
-            "category": self.category.value,
-            "retryable": self.retryable,
-            "message": self.message,
-            "context": dict(self.context),
-        }
-
 
 class ConfigError(AppError):
     category = ErrorCategory.CONFIG

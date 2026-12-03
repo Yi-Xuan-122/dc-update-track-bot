@@ -1,22 +1,27 @@
+# 开发镜像。依赖集合与生产共用 requirements.lock，并在此基础上安装开发工具。
 FROM python:3.11-alpine AS builder
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
 
 WORKDIR /opt/pysetup
 
-RUN apk update && \
-    apk add --no-cache gcc musl-dev mariadb-connector-c-dev linux-headers
+RUN apk add --no-cache build-base linux-headers
 
-COPY requirements.txt .
+COPY requirements.lock requirements-dev.txt ./
 
-RUN pip install --no-cache-dir --target /opt/pysetup/deps -r requirements.txt
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install -r requirements-dev.txt
 
 FROM python:3.11-alpine
 
-WORKDIR /workspace	
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
-RUN apk update && \
-    apk add --no-cache mariadb-connector-c
+WORKDIR /workspace
 
-COPY --from=builder /opt/pysetup/deps /usr/local/lib/python3.11/site-packages
+COPY --from=builder /opt/venv /opt/venv
 
 COPY . .
 # --- DVE --- 仅在开发环境中注释以下代码

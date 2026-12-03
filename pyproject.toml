@@ -18,12 +18,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "ruff>=0.17.6",
-    "pyright>=1.1.414",
-    "pytest>=9.2.0",
-    "pytest-asyncio>=1.5.0",
-    "pip-audit>=2.7.0",
-    "vulture>=2.11",
+    "ruff==0.17.6",
+    "pyright==1.1.414",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pip-audit==2.10.1",
+    "vulture==2.16",
+    "packaging==26.4",
 ]
 
 [tool.ruff]
@@ -52,6 +53,7 @@ include = [
     "src/bot_app.py",
     "main.py",
     "tests",
+    "scripts",
 ]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"

@@ -35,9 +35,6 @@ class HistoryError(Exception):
         self.code = code
         self.message = message
 
-    def to_safe_dict(self) -> dict[str, str]:
-        return {"code": self.code, "message": self.message}
-
 
 class HistoryService:
     def __init__(

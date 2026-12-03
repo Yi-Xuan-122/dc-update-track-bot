@@ -460,10 +460,6 @@ def _parse_id_set(raw: str, key: str) -> frozenset[int]:
     return frozenset(result)
 
 
-def _parse_id_tuple(raw: str, key: str) -> tuple[int, ...]:
-    return tuple(sorted(_parse_id_set(raw, key)))
-
-
 def _parse_optional_int(raw: str, key: str) -> int | None:
     text = _clean_text(raw)
     if not text:

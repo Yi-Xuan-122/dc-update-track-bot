@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Mapping
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -70,17 +70,6 @@ class MediaService:
             blob = await self._download(url)
             self._put(url, blob)
             return blob
-
-    async def fetch_many(
-        self, urls: Iterable[str], max_total_bytes: int | None = None
-    ) -> list[MediaBlob]:
-        unique = list(dict.fromkeys(urls))
-        blobs = await asyncio.gather(*(self.fetch(url) for url in unique))
-        total = sum(len(blob.data) for blob in blobs)
-        limit = max_total_bytes or self.settings.max_agent_bytes
-        if total > limit:
-            raise LLMError("图片总量超过上限", category="media", retryable=False)
-        return blobs
 
     async def _download(self, url: str) -> MediaBlob:
         current = url

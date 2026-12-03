@@ -1,0 +1,29 @@
+# 构建上下文排除项。开发与生产镜像共用同一上下文：
+# 生产镜像只 COPY main.py 与 src，因此测试与文档不会进入生产镜像。
+.git
+.gitignore
+.vscode
+.idea
+.env
+.env.*
+!.env.example
+config/*
+!config/examples
+!config/examples/**
+src/chat/chat_env.py
+src/summary/summary_env.py
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.venv
+venv
+*.log
+logs
+data
+backup
+backups
+file_list.md
+test.py
+backup.sh

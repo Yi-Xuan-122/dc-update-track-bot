@@ -242,15 +242,6 @@ class LotteryRepository:
             rows = await cursor.fetchall()
         return [Prize(int(row["prize_id"]), str(row["prize_text"])) for row in rows]
 
-    async def count_prizes(self, lottery_id: int) -> int:
-        async with self.database.transaction() as cursor:
-            await cursor.execute(
-                "SELECT COUNT(*) FROM lottery_prizes WHERE lottery_id = %s",
-                (lottery_id,),
-            )
-            row = await cursor.fetchone()
-        return int(row[0]) if row else 0
-
     async def count_preview_queue(self) -> int:
         async with self.database.transaction() as cursor:
             await cursor.execute("SELECT COUNT(*) FROM lottery_preview_queue")
@@ -266,16 +257,6 @@ class LotteryRepository:
                 (creator_id,),
             )
             return await cursor.fetchone()
-
-    async def get_entry(self, lottery_id: int, user_id: int) -> EntryRecord | None:
-        async with self.database.transaction(dict_cursor=True) as cursor:
-            await cursor.execute(
-                "SELECT user_id, answered_correct FROM lottery_entries "
-                "WHERE lottery_id = %s AND user_id = %s",
-                (lottery_id, user_id),
-            )
-            row = await cursor.fetchone()
-        return self._entry(row) if row else None
 
     async def count_entries(self, lottery_id: int) -> int:
         async with self.database.transaction() as cursor:
@@ -1578,33 +1559,6 @@ class LotteryRepository:
                 )
         return aggregate
 
-    async def list_delivery_lottery_ids(
-        self, now: datetime.datetime, limit: int
-    ) -> list[int]:
-        now_value = persist_time(now)
-        if now_value is None:
-            return []
-        placeholders = ",".join(["%s"] * len(DRAW_DELIVERY_TYPES))
-        async with self.database.transaction() as cursor:
-            await cursor.execute(
-                f"""
-                SELECT DISTINCT lottery_id FROM lottery_deliveries
-                WHERE delivery_type IN ({placeholders})
-                  AND status IN (%s, %s)
-                  AND (next_retry_at IS NULL OR next_retry_at <= %s)
-                ORDER BY lottery_id LIMIT %s
-                """,
-                (
-                    *DRAW_DELIVERY_TYPES,
-                    DeliveryTaskState.PENDING.value,
-                    DeliveryTaskState.RETRY_WAIT.value,
-                    now_value,
-                    limit,
-                ),
-            )
-            rows = await cursor.fetchall()
-        return [int(row[0]) for row in rows]
-
     async def list_unfinished_delivery_ids(self, limit: int) -> list[int]:
         async with self.database.transaction() as cursor:
             await cursor.execute(
@@ -1782,15 +1736,6 @@ class LotteryRepository:
     # ------------------------------------------------------------------
     # 查询
     # ------------------------------------------------------------------
-
-    async def count_winners(self, lottery_id: int) -> int:
-        async with self.database.transaction() as cursor:
-            await cursor.execute(
-                "SELECT COUNT(*) FROM lottery_winners WHERE lottery_id = %s",
-                (lottery_id,),
-            )
-            row = await cursor.fetchone()
-        return int(row[0]) if row else 0
 
     async def recover_error(
         self,
@@ -2041,24 +1986,6 @@ class LotteryRepository:
             )
             for row in rows
         ]
-
-    async def entry_message_ids(self, lottery_id: int) -> list[int]:
-        async with self.database.transaction() as cursor:
-            await cursor.execute(
-                """
-                SELECT discord_message_id FROM lottery_deliveries
-                WHERE lottery_id = %s AND delivery_type = %s
-                  AND status = %s AND discord_message_id IS NOT NULL
-                ORDER BY part_index
-                """,
-                (
-                    lottery_id,
-                    DeliveryType.ENTRY_PUBLICATION.value,
-                    DeliveryTaskState.SENT.value,
-                ),
-            )
-            rows = await cursor.fetchall()
-        return [int(row[0]) for row in rows]
 
     async def next_wake_at(
         self, stale_sending_seconds: float = 120.0
