@@ -55,6 +55,41 @@ def get_service(bot: Any) -> LotteryService:
     return service
 
 
+def _log_response_failure(event: str, exc: BaseException) -> None:
+    log.warning(
+        "Lottery 交互最终响应失败 event=%s type=%s",
+        event,
+        type(exc).__name__,
+        extra={
+            "event": "lottery_interaction_response_failed",
+            "stage": event,
+            "exception_type": type(exc).__name__,
+        },
+    )
+
+
+async def _safe_edit_original(
+    interaction: discord.Interaction, *, event: str, **kwargs: Any
+) -> None:
+    """业务已经结束后更新原响应；失败只记录，不回滚业务。"""
+
+    try:
+        await interaction.edit_original_response(**kwargs)
+    except Exception as exc:
+        _log_response_failure(event, exc)
+
+
+async def _safe_followup(
+    interaction: discord.Interaction, *, event: str, **kwargs: Any
+) -> None:
+    """业务已经结束后发送后续消息；失败只记录，不回滚业务。"""
+
+    try:
+        await interaction.followup.send(**kwargs)
+    except Exception as exc:
+        _log_response_failure(event, exc)
+
+
 def build_prize_hosting_text(prize_hosting_enabled: bool, creator_id: int) -> str:
     if prize_hosting_enabled:
         return "已启用。开奖时将自动私聊中奖者奖品内容。"
@@ -249,8 +284,10 @@ class LotteryJoinButton(
                 view = QuizAnswerView(
                     self.lottery_id, question, [str(item) for item in options]
                 )
-                await interaction.followup.send(
-                    question,
+                await _safe_followup(
+                    interaction,
+                    event="lottery_quiz_prompt",
+                    content=question,
                     view=view,
                     ephemeral=True,
                 )
@@ -262,16 +299,34 @@ class LotteryJoinButton(
                 member=await resolve_interaction_member(interaction),
                 channel_id=interaction.channel_id,
             )
-            await interaction.followup.send(result.message, ephemeral=True)
         except LotteryConfigError as exc:
-            await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="lottery_join_rejected",
+                content=f"❌ {exc}",
+                ephemeral=True,
+            )
+            return
         except Exception:
             log.exception(
                 "处理抽奖参与按钮失败 lottery=%s",
                 self.lottery_id,
                 extra={"event": "lottery_join_failed"},
             )
-            await interaction.followup.send("❌ 参与失败，请稍后再试。", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="lottery_join_failed",
+                content="❌ 参与失败，请稍后再试。",
+                ephemeral=True,
+            )
+            return
+        # 参与结果已经提交，后续响应失败不得改写业务事实。
+        await _safe_followup(
+            interaction,
+            event="lottery_join_done",
+            content=result.message,
+            ephemeral=True,
+        )
 
 
 def preview_button_spec(action: str) -> tuple[str, discord.ButtonStyle]:
@@ -316,11 +371,16 @@ class LotteryPreviewButton(
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if self.action == "edit":
+            # 读取配置后才能打开 Modal；先 defer，再用一个只负责打开
+            # Modal 的后续按钮完成交互，避免 Modal 之前发生数据库等待。
+            await interaction.response.defer(ephemeral=True, thinking=True)
             try:
                 await self._handle_edit(interaction)
             except LotteryConfigError as exc:
-                await interaction.response.send_message(
-                    f"❌ {exc}", ephemeral=True
+                await _safe_edit_original(
+                    interaction,
+                    event="lottery_edit_action_rejected",
+                    content=f"❌ {exc}",
                 )
             except Exception:
                 log.exception(
@@ -328,8 +388,10 @@ class LotteryPreviewButton(
                     self.action,
                     extra={"event": "lottery_preview_action_failed"},
                 )
-                await interaction.response.send_message(
-                    "❌ 操作失败，请稍后再试。", ephemeral=True
+                await _safe_edit_original(
+                    interaction,
+                    event="lottery_edit_action_failed",
+                    content="❌ 操作失败，请稍后再试。",
                 )
             return
         await interaction.response.defer(ephemeral=True)
@@ -395,21 +457,25 @@ class LotteryPreviewButton(
         service = get_service(interaction.client)
         event = await service.get_event(self.lottery_id)
         if event.creator_id != interaction.user.id:
-            await interaction.response.send_message(
-                "❌ 只有创建者可以修改。", ephemeral=True
-            )
-            return
+            raise LotteryConfigError("只有创建者可以修改。")
         if event.lifecycle is not LotteryLifecycle.PREVIEW:
-            await interaction.response.send_message(
-                "⚠️ 只有预览状态可修改。", ephemeral=True
-            )
-            return
-        await interaction.response.send_modal(LotteryEditModal(event))
+            raise LotteryConfigError("只有预览状态可修改。")
+        await _safe_edit_original(
+            interaction,
+            event="lottery_edit_open",
+            content="请点击下方按钮打开修改窗口。",
+            view=LotteryEditOpenView(event),
+        )
 
     async def _handle_cancel(self, interaction: discord.Interaction) -> None:
         service = get_service(interaction.client)
         await service.cancel_preview(self.lottery_id, interaction.user.id)
-        await interaction.followup.send("✅ 抽奖已关闭。", ephemeral=True)
+        await _safe_followup(
+            interaction,
+            event="lottery_cancel_done",
+            content="✅ 抽奖已关闭。",
+            ephemeral=True,
+        )
 
 
 class LotteryPreviewView(ui.View):
@@ -454,25 +520,35 @@ class PrizeModal(ui.Modal):
         self.add_item(self.prize_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        # Modal 提交同样受 3 秒首次响应约束，先 defer 再执行数据库写入。
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             service = get_service(interaction.client)
             count = await service.add_prizes(
                 self.lottery_id, interaction.user.id, self.prize_input.value
             )
-            await interaction.response.send_message(
-                f"✅ 已添加 {count} 个奖品。", ephemeral=True
-            )
         except LotteryConfigError as exc:
-            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+            await _safe_edit_original(
+                interaction, event="prize_add_rejected", content=f"❌ {exc}"
+            )
+            return
         except Exception:
             log.exception(
                 "添加奖品失败 lottery=%s",
                 self.lottery_id,
                 extra={"event": "lottery_prize_add_failed"},
             )
-            await interaction.response.send_message(
-                "❌ 添加失败，请稍后再试。", ephemeral=True
+            await _safe_edit_original(
+                interaction,
+                event="prize_add_failed",
+                content="❌ 添加失败，请稍后再试。",
             )
+            return
+        await _safe_edit_original(
+            interaction,
+            event="prize_add_done",
+            content=f"✅ 已添加 {count} 个奖品。",
+        )
 
 
 class PrizeBulkDeleteModal(ui.Modal):
@@ -487,25 +563,34 @@ class PrizeBulkDeleteModal(ui.Modal):
         self.add_item(self.prize_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             service = get_service(interaction.client)
             count = await service.delete_prizes(
                 self.lottery_id, interaction.user.id, self.prize_input.value
             )
-            await interaction.response.send_message(
-                f"✅ 已删除 {count} 个奖品。", ephemeral=True
-            )
         except LotteryConfigError as exc:
-            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+            await _safe_edit_original(
+                interaction, event="prize_bulk_delete_rejected", content=f"❌ {exc}"
+            )
+            return
         except Exception:
             log.exception(
                 "批量删除奖品失败 lottery=%s",
                 self.lottery_id,
                 extra={"event": "lottery_prize_delete_failed"},
             )
-            await interaction.response.send_message(
-                "❌ 删除失败，请稍后再试。", ephemeral=True
+            await _safe_edit_original(
+                interaction,
+                event="prize_bulk_delete_failed",
+                content="❌ 删除失败，请稍后再试。",
             )
+            return
+        await _safe_edit_original(
+            interaction,
+            event="prize_bulk_delete_done",
+            content=f"✅ 已删除 {count} 个奖品。",
+        )
 
 
 class PrizeDeleteSelect(ui.Select):
@@ -527,14 +612,12 @@ class PrizeDeleteSelect(ui.Select):
         self.lottery_id = lottery_id
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
         try:
             prize_id = int(self.values[0])
             service = get_service(interaction.client)
             await service.delete_prize(
                 self.lottery_id, interaction.user.id, prize_id
-            )
-            await interaction.response.send_message(
-                "✅ 奖品已删除。", ephemeral=True
             )
         except Exception:
             log.exception(
@@ -542,9 +625,19 @@ class PrizeDeleteSelect(ui.Select):
                 self.lottery_id,
                 extra={"event": "lottery_prize_delete_one_failed"},
             )
-            await interaction.response.send_message(
-                "❌ 删除失败，请稍后再试。", ephemeral=True
+            await _safe_followup(
+                interaction,
+                event="prize_delete_one_failed",
+                content="❌ 删除失败，请稍后再试。",
+                ephemeral=True,
             )
+            return
+        await _safe_followup(
+            interaction,
+            event="prize_delete_one_done",
+            content="✅ 奖品已删除。",
+            ephemeral=True,
+        )
 
 
 class PrizePageButton(ui.Button):
@@ -608,13 +701,7 @@ class PrizeManageView(ui.View):
         self, interaction: discord.Interaction, button: ui.Button
     ) -> None:
         del button
-        service = get_service(interaction.client)
-        prizes = await service.repository.list_prizes(self.lottery_id)
-        if not prizes:
-            await interaction.response.send_message(
-                "⚠️ 当前没有奖品可删除。", ephemeral=True
-            )
-            return
+        # Modal 必须是首次响应；奖品存在性由提交阶段的服务校验。
         await interaction.response.send_modal(
             PrizeBulkDeleteModal(self.lottery_id)
         )
@@ -624,16 +711,36 @@ class PrizeManageView(ui.View):
         self, interaction: discord.Interaction, button: ui.Button
     ) -> None:
         del button
-        service = get_service(interaction.client)
-        prizes = await service.repository.list_prizes(self.lottery_id)
+        # 列表查询可能触发数据库等待，先 defer 为私有响应。
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            service = get_service(interaction.client)
+            prizes = await service.repository.list_prizes(self.lottery_id)
+        except Exception:
+            log.exception(
+                "读取奖品列表失败 lottery=%s",
+                self.lottery_id,
+                extra={"event": "lottery_prize_list_failed"},
+            )
+            await _safe_edit_original(
+                interaction,
+                event="prize_delete_list_failed",
+                content="❌ 删除失败，请稍后再试。",
+            )
+            return
         if not prizes:
-            await interaction.response.send_message(
-                "⚠️ 当前没有奖品可删除。", ephemeral=True
+            await _safe_edit_original(
+                interaction,
+                event="prize_delete_empty",
+                content="⚠️ 当前没有奖品可删除。",
             )
             return
         view = PrizeDeleteView(self.lottery_id, prizes)
-        await interaction.response.send_message(
-            "选择要删除的奖品：", view=view, ephemeral=True
+        await _safe_edit_original(
+            interaction,
+            event="prize_delete_select",
+            content="选择要删除的奖品：",
+            view=view,
         )
 
     @ui.button(label="刷新", style=discord.ButtonStyle.primary)
@@ -641,20 +748,68 @@ class PrizeManageView(ui.View):
         self, interaction: discord.Interaction, button: ui.Button
     ) -> None:
         del button
-        service = get_service(interaction.client)
-        event = await service.get_event(self.lottery_id)
-        prizes = await service.repository.list_prizes(self.lottery_id)
+        # 组件先 defer 为原消息更新，再读取最新奖品。
+        await interaction.response.defer()
+        try:
+            service = get_service(interaction.client)
+            event = await service.get_event(self.lottery_id)
+            prizes = await service.repository.list_prizes(self.lottery_id)
+        except Exception:
+            log.exception(
+                "刷新奖品列表失败 lottery=%s",
+                self.lottery_id,
+                extra={"event": "lottery_prize_refresh_failed"},
+            )
+            await interaction.followup.send(
+                "❌ 刷新失败，请稍后再试。", ephemeral=True
+            )
+            return
         embed = build_prize_manage_embed(
             prizes, event.prize_hosting_enabled, event.creator_id
         )
-        if interaction.message:
-            await interaction.response.edit_message(embed=embed, view=self)
-        else:
+        await _safe_edit_original(
+            interaction,
+            event="prize_refresh_done",
+            embed=embed,
+            view=self,
+        )
+
+
+
+
+class LotteryEditOpenButton(ui.Button):
+    """只负责打开修改 Modal 的后续按钮。
+
+    该交互不访问数据库，因此 Modal 始终是它的首次响应；
+    权限与生命周期在按钮回调中同步复核，并在 Modal 提交时再次校验。
+    """
+
+    def __init__(self, event: LotteryEvent) -> None:
+        super().__init__(
+            label="打开修改窗口",
+            style=discord.ButtonStyle.primary,
+        )
+        self.event = event
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.event.creator_id:
             await interaction.response.send_message(
-                embed=embed, view=self, ephemeral=True
+                "❌ 只有创建者可以修改。", ephemeral=True
             )
+            return
+        if self.event.lifecycle is not LotteryLifecycle.PREVIEW:
+            await interaction.response.send_message(
+                "⚠️ 只有预览状态可修改。", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(LotteryEditModal(self.event))
 
 
+class LotteryEditOpenView(ui.View):
+    def __init__(self, event: LotteryEvent) -> None:
+        super().__init__(timeout=300)
+        self.event = event
+        self.add_item(LotteryEditOpenButton(event))
 
 
 class LotteryEditModal(ui.Modal):
@@ -693,6 +848,8 @@ class LotteryEditModal(ui.Modal):
         self.add_item(self.draw_time_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        # 配置校验与更新都发生在首次响应之后；最终结果写入原响应。
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             service = get_service(interaction.client)
             min_join_days = int(self.join_days_input.value)
@@ -732,24 +889,35 @@ class LotteryEditModal(ui.Modal):
                 config_data,
                 self.event.prize_hosting_enabled,
             )
-            await interaction.response.send_message(
-                "✅ 抽奖配置已更新。", ephemeral=True
-            )
         except LotteryConfigError as exc:
-            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
-        except ValueError as exc:
-            await interaction.response.send_message(
-                f"❌ 配置格式无效: {exc}", ephemeral=True
+            await _safe_edit_original(
+                interaction, event="lottery_edit_rejected", content=f"❌ {exc}"
             )
+            return
+        except ValueError as exc:
+            await _safe_edit_original(
+                interaction,
+                event="lottery_edit_invalid",
+                content=f"❌ 配置格式无效: {exc}",
+            )
+            return
         except Exception:
             log.exception(
                 "修改抽奖配置失败 lottery=%s",
                 self.event.lottery_id,
                 extra={"event": "lottery_config_update_failed"},
             )
-            await interaction.response.send_message(
-                "❌ 修改失败，请稍后再试。", ephemeral=True
+            await _safe_edit_original(
+                interaction,
+                event="lottery_edit_failed",
+                content="❌ 修改失败，请稍后再试。",
             )
+            return
+        await _safe_edit_original(
+            interaction,
+            event="lottery_edit_done",
+            content="✅ 抽奖配置已更新。",
+        )
 
 
 class QuizAnswerSelect(ui.Select):
@@ -782,18 +950,33 @@ class QuizAnswerSelect(ui.Select):
                 channel_id=interaction.channel_id,
                 answer=self.values[0],
             )
-            await interaction.followup.send(result.message, ephemeral=True)
         except LotteryConfigError as exc:
-            await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="lottery_quiz_answer_rejected",
+                content=f"❌ {exc}",
+                ephemeral=True,
+            )
+            return
         except Exception:
             log.exception(
                 "提交抽奖答案失败 lottery=%s",
                 self.lottery_id,
                 extra={"event": "lottery_quiz_answer_failed"},
             )
-            await interaction.followup.send(
-                "❌ 提交失败，请稍后再试。", ephemeral=True
+            await _safe_followup(
+                interaction,
+                event="lottery_quiz_answer_failed",
+                content="❌ 提交失败，请稍后再试。",
+                ephemeral=True,
             )
+            return
+        await _safe_followup(
+            interaction,
+            event="lottery_quiz_answer_done",
+            content=result.message,
+            ephemeral=True,
+        )
 
 
 class QuizAnswerView(ui.View):

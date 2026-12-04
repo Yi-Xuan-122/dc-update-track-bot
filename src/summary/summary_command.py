@@ -11,6 +11,7 @@ from src.scheduler.models import HistoryRequest
 from src.scheduler.service import HistoryError
 from typing import Any, List, Optional
 from src.config import AppConfig, get_config, read_text
+from src.core.diagnostics import exception_chain_types
 import asyncio
 import re
 
@@ -118,7 +119,16 @@ class summarizerCog(commands.Cog):
             logging.info("Summary Cog loaded")
         except Exception as e:
             self.llm = None
-            logging.error(f"Failed to load Summary Cog: {e}")
+            logging.error(
+                "Summary Cog 初始化失败 type=%s chain=%s",
+                type(e).__name__,
+                exception_chain_types(e),
+                extra={
+                    "event": "summary_cog_init_failed",
+                    "exception_type": type(e).__name__,
+                    "exception_chain": exception_chain_types(e),
+                },
+            )
 
     def update_config(self, config: AppConfig) -> None:
         """L1 快照更新：保留 LLM 代际，只刷新提示词与业务参数。"""
@@ -176,9 +186,9 @@ class summarizerCog(commands.Cog):
             return
         match = re.match(r'https://discord.com/channels/(\d+)/(\d+)/(\d+)', url)
         if not match:
-            await interaction.followup.send(
-                "❌ 提供的URL格式无效。请提供一条完整的消息链接。",
-                ephemeral=True
+            await interaction.edit_original_response(
+                content="❌ 提供的URL格式无效。请提供一条完整的消息链接。",
+                view=None,
             )
             return
         guild_id,channel_id,message_id = match.groups()
@@ -303,5 +313,16 @@ class summarizerCog(commands.Cog):
         except asyncio.TimeoutError:
             await interaction.edit_original_response(content="❌ | 处理超时（消息抓取或 AI 响应过慢）。")
         except Exception as e:
-            log.error(f"发生异常: {e}", exc_info=True)
-            await interaction.edit_original_response(content=f"❌ | 程序运行出错: {str(e)}")
+            log.error(
+                "Summary 处理失败 type=%s chain=%s",
+                type(e).__name__,
+                exception_chain_types(e),
+                extra={
+                    "event": "summary_processing_failed",
+                    "exception_type": type(e).__name__,
+                    "exception_chain": exception_chain_types(e),
+                },
+            )
+            await interaction.edit_original_response(
+                content="❌ | 程序运行出错，请稍后重试。"
+            )

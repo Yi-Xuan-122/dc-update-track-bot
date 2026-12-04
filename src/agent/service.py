@@ -18,6 +18,12 @@ from src.agent.models import (
     AgentState,
 )
 from src.config import AgentSettings
+from src.core.diagnostics import (
+    exception_chain_types,
+    mark_logged,
+    was_logged,
+)
+from src.llm.media import media_failure_placeholder, validate_image_bytes
 from src.llm.service import LLMService
 from src.llm.types import (
     ContentPart,
@@ -157,6 +163,7 @@ class AgentService:
     async def _run_inner(
         self, request: AgentRequest, context: ToolContext, deadline: float
     ) -> AgentResult:
+        started = time.monotonic()
         mode = request.tool_mode
         if mode not in {"native", "custom", "disabled"}:
             raise AgentError("未知工具模式", code="invalid_tool_mode")
@@ -219,7 +226,10 @@ class AgentService:
         try:
             async with asyncio.timeout(remaining):
                 resolved, image_base_bytes = await self._resolve_initial_images(
-                    request.messages, image_limit
+                    request.messages,
+                    image_limit,
+                    optional=request.optional_images,
+                    agent_id=agent_id,
                 )
         except TimeoutError:
             return self._result(
@@ -232,6 +242,29 @@ class AgentService:
                 error_code="agent_timeout",
             )
         except LLMError as exc:
+            stage = getattr(exc, "stage", None) or "media_fetch"
+            reason = getattr(exc, "reason", None) or "fetch_failed"
+            log.warning(
+                "Agent 初始图片解析失败 agent=%s stage=%s reason=%s "
+                "error_code=%s retryable=%s elapsed_ms=%s",
+                agent_id,
+                stage,
+                reason,
+                exc.category,
+                exc.retryable,
+                int((time.monotonic() - started) * 1000),
+                extra={
+                    "event": "agent_initial_media_failed",
+                    "agent_id": agent_id,
+                    "stage": stage,
+                    "reason": reason,
+                    "error_code": exc.category,
+                    "retryable": exc.retryable,
+                    "exception_type": type(exc).__name__,
+                    "exception_chain": exception_chain_types(exc),
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                },
+            )
             return self._result(
                 state,
                 AgentState.FAILED,
@@ -243,6 +276,20 @@ class AgentService:
                 message=exc.message,
             )
         if image_base_bytes > image_limit:
+            log.warning(
+                "Agent 初始图片预算超限 agent=%s bytes=%s limit=%s",
+                agent_id,
+                image_base_bytes,
+                image_limit,
+                extra={
+                    "event": "agent_initial_media_budget",
+                    "agent_id": agent_id,
+                    "stage": "agent_budget",
+                    "reason": "initial_total",
+                    "bytes": image_base_bytes,
+                    "limit": image_limit,
+                },
+            )
             return self._result(
                 state,
                 AgentState.FAILED,
@@ -296,6 +343,32 @@ class AgentService:
                     message=exc.message,
                 )
             except LLMError as exc:
+                stage = getattr(exc, "stage", None) or "llm_request"
+                reason = getattr(exc, "reason", None)
+                log.warning(
+                    "Agent LLM 请求失败 agent=%s round=%s stage=%s reason=%s "
+                    "error_code=%s status=%s retryable=%s elapsed_ms=%s",
+                    agent_id,
+                    rounds,
+                    stage,
+                    reason,
+                    exc.category,
+                    exc.status,
+                    exc.retryable,
+                    int((time.monotonic() - started) * 1000),
+                    extra={
+                        "event": "agent_llm_request_failed",
+                        "agent_id": agent_id,
+                        "stage": stage,
+                        "reason": reason,
+                        "error_code": exc.category,
+                        "http_status": exc.status,
+                        "retryable": exc.retryable,
+                        "exception_type": type(exc).__name__,
+                        "exception_chain": exception_chain_types(exc),
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    },
+                )
                 return self._result(
                     state,
                     AgentState.FAILED,
@@ -576,31 +649,104 @@ class AgentService:
         )
 
     async def _resolve_initial_images(
-        self, messages: tuple[Message, ...], limit: int
+        self,
+        messages: tuple[Message, ...],
+        limit: int,
+        *,
+        optional: bool = False,
+        agent_id: str = "",
     ) -> tuple[tuple[Message, ...], int]:
-        """解析初始上下文中的 URL 图片，并返回实际字节数。"""
+        """解析初始上下文中的 URL 图片，并返回实际字节数。
+
+        ``optional=True`` 表示这些图片只是聊天上下文的一部分：可预期的
+        Media 失败替换为同位置的文本占位，其他内容继续处理。整体超时、
+        取消、MemoryError 与非预期内部异常仍然向上传播。
+        """
 
         media = getattr(self.llm, "media", None)
-        if media is None:
-            return messages, _initial_image_bytes(messages)
+        media_settings = getattr(media, "settings", None)
+        max_image_bytes = getattr(media_settings, "max_image_bytes", None)
         total = 0
+        skipped = 0
+        budget_skipped = 0
 
-        async def resolve(image: ImagePart) -> ImagePart:
-            nonlocal total
+        def log_skipped(exc: LLMError) -> None:
+            """同一次失败只输出一条 Warning，具体诊断由底层模块负责。"""
+
+            if was_logged(exc):
+                return
+            stage = getattr(exc, "stage", None) or "media_fetch"
+            reason = getattr(exc, "reason", None) or "fetch_failed"
+            log.warning(
+                "Agent 跳过不可用图片 agent=%s stage=%s reason=%s "
+                "error_code=%s retryable=%s",
+                agent_id,
+                stage,
+                reason,
+                exc.category,
+                exc.retryable,
+                extra={
+                    "event": "agent_media_skipped",
+                    "agent_id": agent_id or None,
+                    "stage": stage,
+                    "reason": reason,
+                    "error_code": exc.category,
+                    "retryable": exc.retryable,
+                    "exception_type": type(exc).__name__,
+                    "exception_chain": exception_chain_types(exc),
+                },
+            )
+            mark_logged(exc)
+
+        async def resolve(image: ImagePart) -> ImagePart | TextPart:
+            nonlocal total, skipped, budget_skipped
             if image.url and image.data is None:
-                blob = await media.fetch(image.url)
-                total += len(blob.data)
-                if total > limit:
+                if media is None:
+                    if not optional:
+                        return image
+                    skipped += 1
+                    placeholder = "[图片不可用：加载失败]"
+                    return TextPart(placeholder)
+                try:
+                    blob = await media.fetch(image.url)
+                except LLMError as exc:
+                    if not optional:
+                        raise
+                    skipped += 1
+                    log_skipped(exc)
+                    return TextPart(media_failure_placeholder(exc))
+                data = blob.data
+                mime_type = blob.mime_type
+            else:
+                data = image.data or b""
+                mime_type = image.mime_type
+
+            if optional and max_image_bytes is not None:
+                try:
+                    mime_type = validate_image_bytes(
+                        data, mime_type, int(max_image_bytes)
+                    )
+                except LLMError as exc:
+                    skipped += 1
+                    log_skipped(exc)
+                    return TextPart(media_failure_placeholder(exc))
+
+            size = len(data)
+            if total + size > limit:
+                if not optional:
                     raise LLMError(
                         "初始上下文图片超过上限", category="media"
                     )
-                return ImagePart(
-                    data=blob.data,
-                    mime_type=blob.mime_type,
-                    label=image.label,
-                )
-            total += len(image.data or b"")
-            return image
+                # 预算不足只跳过当前图片；后续更小的图片仍可纳入。
+                skipped += 1
+                budget_skipped += 1
+                return TextPart("[图片不可用：超出图片预算]")
+            total += size
+            return ImagePart(
+                data=data,
+                mime_type=mime_type,
+                label=image.label,
+            )
 
         resolved: list[Message] = []
         for message in messages:
@@ -609,12 +755,26 @@ class AgentService:
                 if isinstance(part, ImagePart):
                     parts.append(await resolve(part))
                 elif isinstance(part, ToolResultPart):
-                    images = tuple(
-                        [await resolve(image) for image in part.result.images]
-                    )
+                    kept: list[ImagePart] = []
+                    notes: list[str] = []
+                    for image in part.result.images:
+                        item = await resolve(image)
+                        if isinstance(item, ImagePart):
+                            kept.append(item)
+                        else:
+                            notes.append(item.text)
+                    content = part.result.content
+                    if notes:
+                        content = (
+                            content + "\n" if content else ""
+                        ) + "\n".join(notes)
                     parts.append(
                         ToolResultPart(
-                            replace(part.result, images=images)
+                            replace(
+                                part.result,
+                                images=tuple(kept),
+                                content=content,
+                            )
                         )
                     )
                 else:
@@ -625,6 +785,35 @@ class AgentService:
                     parts=tuple(parts),
                     native=message.native,
                 )
+            )
+        if budget_skipped:
+            log.warning(
+                "Agent 初始图片预算不足，已跳过 agent=%s count=%s used=%s limit=%s",
+                agent_id,
+                budget_skipped,
+                total,
+                limit,
+                extra={
+                    "event": "agent_media_budget_skipped",
+                    "agent_id": agent_id or None,
+                    "stage": "agent_budget",
+                    "reason": "initial_total",
+                    "skipped_count": budget_skipped,
+                    "used_bytes": total,
+                    "limit": limit,
+                },
+            )
+        if skipped:
+            log.info(
+                "Agent 已跳过不可用图片 agent=%s count=%s",
+                agent_id,
+                skipped,
+                extra={
+                    "event": "agent_media_skipped_summary",
+                    "agent_id": agent_id or None,
+                    "skipped_count": skipped,
+                    "budget_skipped": budget_skipped,
+                },
             )
         return tuple(resolved), total
 
@@ -690,6 +879,20 @@ class AgentService:
                 record.content, tuple(kept), rejected
             )
             if rejected:
+                log.warning(
+                    "Agent 图片预算拒绝 rejected=%s used=%s limit=%s",
+                    len(rejected),
+                    used,
+                    limit,
+                    extra={
+                        "event": "agent_image_budget_rejected",
+                        "stage": "agent_budget",
+                        "reason": "tool_result",
+                        "rejected_count": len(rejected),
+                        "used_bytes": used,
+                        "limit": limit,
+                    },
+                )
                 content += "\n[images rejected: " + ", ".join(
                     f"{label}: {reason}"
                     for label, reason in rejected.items()
@@ -852,21 +1055,6 @@ def _render_admitted_image_markers(
         return f"not provided ({rejected.get(label, 'unavailable')})"
 
     return _IMAGE_MARKER.sub(replace, content)
-
-
-def _initial_image_bytes(messages: tuple[Message, ...]) -> int:
-    """统计初始上下文中已知大小的图片字节。"""
-
-    total = 0
-    for message in messages:
-        for part in message.parts:
-            if isinstance(part, ImagePart):
-                total += len(part.data or b"")
-            elif isinstance(part, ToolResultPart):
-                total += sum(
-                    len(image.data or b"") for image in part.result.images
-                )
-    return total
 
 
 @dataclass

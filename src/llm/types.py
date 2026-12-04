@@ -38,6 +38,8 @@ class LLMError(Exception):
         status: int | None = None,
         retryable: bool = False,
         retry_after: float | None = None,
+        stage: str | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -45,6 +47,8 @@ class LLMError(Exception):
         self.status = status
         self.retryable = retryable
         self.retry_after = retry_after
+        self.stage = stage
+        self.reason = reason
 
 
 class LLMConfigError(LLMError):
@@ -53,8 +57,20 @@ class LLMConfigError(LLMError):
 
 
 class LLMProtocolError(LLMError):
-    def __init__(self, message: str) -> None:
-        super().__init__(message, category="protocol", retryable=False)
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            category="protocol",
+            retryable=False,
+            stage=stage,
+            reason=reason,
+        )
 
 
 class LLMAuthError(LLMError):

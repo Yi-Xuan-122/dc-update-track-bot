@@ -49,6 +49,14 @@ _CONTEXT_KEYS = (
     "lottery_id",
     "error_code",
 )
+_HTTP_CLIENT_LOGGERS = ("httpx", "httpcore", "urllib3")
+
+
+def silence_http_client_debug() -> None:
+    """第三方 HTTP 调试日志可能包含完整 URL、头或正文。"""
+
+    for name in _HTTP_CLIENT_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def bind_context(**values: str) -> contextvars.Token:
@@ -363,6 +371,7 @@ class LoggingRuntime:
         level = logging.getLevelName(self.config.level.upper())
         root.setLevel(level if isinstance(level, int) else logging.INFO)
         root.addHandler(self.routing)
+        silence_http_client_debug()
 
         for source in (self.normal_queue, self.critical_queue):
             worker = _QueueWorker(source, self._handlers)

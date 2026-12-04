@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -15,8 +16,15 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 from src.config import MediaSettings
+from src.core.diagnostics import (
+    exception_chain_types,
+    mark_logged,
+    safe_hostname,
+)
 from src.llm.pinned import PinnedTransport, is_public_ip
 from src.llm.types import LLMError
+
+log = logging.getLogger(__name__)
 
 _ALLOWED_MIME = {
     "image/png",
@@ -35,6 +43,36 @@ class MediaBlob:
     data: bytes
     mime_type: str
     source_url: str
+
+
+def media_failure_placeholder(exc: LLMError) -> str:
+    """把可预期的 Media 失败转换为简短、稳定的自然语言占位。"""
+
+    stage = getattr(exc, "stage", None) or ""
+    reason = getattr(exc, "reason", None) or ""
+    if stage == "size_limit":
+        text = "超过大小限制"
+    elif stage == "download_deadline" or reason == "timeout":
+        text = "下载超时"
+    elif stage == "http_status":
+        text = "下载失败"
+    elif stage in {"tcp_tls_connect", "http_transport", "http_response"}:
+        text = "连接失败"
+    elif stage in {"mime_signature", "pillow_decode"}:
+        text = "格式不受支持"
+    elif stage == "url_admission":
+        text = "链接不可用"
+    elif stage == "content_encoding":
+        text = "响应编码不受支持"
+    elif stage == "redirect_limit":
+        text = "重定向次数过多"
+    elif stage == "redirect":
+        text = "重定向失败"
+    elif reason == "agent_budget":
+        text = "超出图片预算"
+    else:
+        text = "加载失败"
+    return f"[图片不可用：{text}]"
 
 
 class MediaService:
@@ -74,90 +112,215 @@ class MediaService:
     async def _download(self, url: str) -> MediaBlob:
         current = url
         deadline = time.monotonic() + self.settings.timeout
+        started = time.monotonic()
         for _ in range(4):
-            validate_public_url(current)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise LLMError(
-                    "图片下载超过总时限",
-                    category="media",
-                    retryable=True,
-                )
+            stage = "url_admission"
+            reason = "invalid_url"
+            host = safe_hostname(current)
+            observed_bytes: int | None = None
             try:
-                async with asyncio.timeout(remaining):
-                    # 禁用自动压缩协商，并在读取正文前拒绝非 identity 编码，
-                    # 避免 HTTPX 在解压阶段先行分配未受限的缓冲区。
-                    async with self._client.stream(
-                        "GET",
-                        current,
-                        headers={"Accept-Encoding": "identity"},
-                    ) as response:
-                        if response.status_code in _REDIRECTS:
-                            location = response.headers.get("location")
-                            if not location:
+                validate_public_url(current)
+                stage = "download_deadline"
+                reason = "timeout"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LLMError(
+                        "图片下载超过总时限",
+                        category="media",
+                        retryable=True,
+                        stage=stage,
+                        reason=reason,
+                    )
+                try:
+                    async with asyncio.timeout(remaining):
+                        # 禁用自动压缩协商，并在读取正文前拒绝非 identity 编码，
+                        # 避免 HTTPX 在解压阶段先行分配未受限的缓冲区。
+                        async with self._client.stream(
+                            "GET",
+                            current,
+                            headers={"Accept-Encoding": "identity"},
+                        ) as response:
+                            if response.status_code in _REDIRECTS:
+                                stage = "redirect"
+                                reason = "missing_location"
+                                location = response.headers.get("location")
+                                if not location:
+                                    raise LLMError(
+                                        "图片重定向缺少 Location",
+                                        category="media",
+                                        stage=stage,
+                                        reason=reason,
+                                    )
+                                current = urljoin(current, location)
+                                continue
+                            if response.status_code != 200:
+                                stage = "http_status"
+                                reason = "non_200"
                                 raise LLMError(
-                                    "图片重定向缺少 Location",
+                                    f"图片下载失败: {response.status_code}",
                                     category="media",
+                                    status=response.status_code,
+                                    retryable=response.status_code == 429
+                                    or response.status_code >= 500,
+                                    stage=stage,
+                                    reason=reason,
                                 )
-                            current = urljoin(current, location)
-                            continue
-                        if response.status_code != 200:
-                            raise LLMError(
-                                f"图片下载失败: {response.status_code}",
-                                category="media",
-                                status=response.status_code,
-                                retryable=response.status_code == 429
-                                or response.status_code >= 500,
-                            )
-                        require_identity_encoding(response.headers)
-                        declared = _declared_length(response.headers)
-                        if (
-                            declared is not None
-                            and declared > self.settings.max_image_bytes
-                        ):
-                            raise LLMError(
-                                "图片超过单图大小上限", category="media"
-                            )
-                        data = bytearray()
-                        async for chunk in response.aiter_bytes(
-                            chunk_size=64 * 1024
-                        ):
-                            if (
-                                len(data) + len(chunk)
-                                > self.settings.max_image_bytes
+                            stage = "content_encoding"
+                            reason = "non_identity"
+                            require_identity_encoding(response.headers)
+                            stage = "size_limit"
+                            reason = "declared_length"
+                            declared = _declared_length(response.headers)
+                            if declared is not None:
+                                observed_bytes = declared
+                                if declared > self.settings.max_image_bytes:
+                                    raise LLMError(
+                                        "图片超过单图大小上限",
+                                        category="media",
+                                        stage=stage,
+                                        reason=reason,
+                                    )
+                            data = bytearray()
+                            reason = "stream_bytes"
+                            async for chunk in response.aiter_bytes(
+                                chunk_size=64 * 1024
                             ):
+                                if (
+                                    len(data) + len(chunk)
+                                    > self.settings.max_image_bytes
+                                ):
+                                    observed_bytes = len(data) + len(chunk)
+                                    raise LLMError(
+                                        "图片超过单图大小上限",
+                                        category="media",
+                                        stage=stage,
+                                        reason=reason,
+                                    )
+                                data.extend(chunk)
+                                observed_bytes = len(data)
+                            stage = "mime_signature"
+                            reason = "not_allowed"
+                            mime_type = sniff_mime(bytes(data))
+                            if mime_type is None or mime_type not in _ALLOWED_MIME:
                                 raise LLMError(
-                                    "图片超过单图大小上限", category="media"
+                                    "图片格式不在白名单",
+                                    category="media",
+                                    stage=stage,
+                                    reason=reason,
                                 )
-                            data.extend(chunk)
-                        mime_type = sniff_mime(bytes(data))
-                        if mime_type is None or mime_type not in _ALLOWED_MIME:
-                            raise LLMError(
-                                "图片格式不在白名单", category="media"
+                            stage = "pillow_decode"
+                            reason = "decode_failed"
+                            validate_image_bytes(
+                                bytes(data),
+                                mime_type,
+                                self.settings.max_image_bytes,
                             )
-                        validate_image_bytes(
-                            bytes(data),
-                            mime_type,
-                            self.settings.max_image_bytes,
-                        )
-                        return MediaBlob(
-                            data=bytes(data),
-                            mime_type=mime_type,
-                            source_url=current,
-                        )
-            except TimeoutError as exc:
-                raise LLMError(
-                    "图片下载超过总时限",
-                    category="media",
-                    retryable=True,
-                ) from exc
+                            return MediaBlob(
+                                data=bytes(data),
+                                mime_type=mime_type,
+                                source_url=current,
+                            )
+                except TimeoutError as exc:
+                    raise LLMError(
+                        "图片下载超过总时限",
+                        category="media",
+                        retryable=True,
+                        stage="download_deadline",
+                        reason="timeout",
+                    ) from exc
+            except LLMError as exc:
+                self._log_failure(
+                    exc=exc,
+                    stage=exc.stage or stage,
+                    reason=exc.reason or reason,
+                    host=host,
+                    started=started,
+                    observed_bytes=observed_bytes,
+                )
+                raise
             except httpx.HTTPError as exc:
-                raise LLMError(
+                stage = getattr(exc, "stage", None) or _http_error_stage(exc)
+                reason = _http_error_reason(exc)
+                self._log_failure(
+                    exc=exc,
+                    stage=stage,
+                    reason=reason,
+                    host=host,
+                    started=started,
+                    observed_bytes=observed_bytes,
+                    error_code=(
+                        "timeout"
+                        if isinstance(exc, httpx.TimeoutException)
+                        else "transport"
+                    ),
+                )
+                error = LLMError(
                     f"图片下载失败: {type(exc).__name__}",
                     category="media",
                     retryable=True,
-                ) from exc
-        raise LLMError("图片重定向次数超过上限", category="media")
+                    stage=stage,
+                    reason=reason,
+                )
+                # 该失败已经由 Media 诊断记录，上层不再重复输出 Warning。
+                mark_logged(error)
+                raise error from exc
+        self._log_failure(
+            exc=None,
+            stage="redirect_limit",
+            reason="too_many",
+            host=safe_hostname(current),
+            started=started,
+        )
+        error = LLMError(
+            "图片重定向次数超过上限",
+            category="media",
+            stage="redirect_limit",
+            reason="too_many",
+        )
+        mark_logged(error)
+        raise error
+
+    def _log_failure(
+        self,
+        *,
+        exc: BaseException | None,
+        stage: str,
+        reason: str,
+        host: str,
+        started: float,
+        observed_bytes: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        status = getattr(exc, "status", None)
+        category = getattr(exc, "category", None)
+        retryable = getattr(exc, "retryable", None)
+        log.warning(
+            "Media 下载失败 stage=%s reason=%s host=%s status=%s type=%s",
+            stage,
+            reason,
+            host,
+            status,
+            type(exc).__name__ if exc is not None else "-",
+            extra={
+                "event": "media_download_failed",
+                "stage": stage,
+                "reason": reason,
+                "hostname": host,
+                "http_status": status,
+                "error_code": error_code or category or "media",
+                "retryable": retryable,
+                "exception_type": (
+                    type(exc).__name__ if exc is not None else None
+                ),
+                "exception_chain": exception_chain_types(exc),
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "bytes": observed_bytes,
+                "limit": self.settings.max_image_bytes,
+            },
+        )
+        if exc is not None:
+            mark_logged(exc)
+
 
     def _get(self, url: str) -> MediaBlob | None:
         item = self._cache.get(url)
@@ -214,24 +377,59 @@ def validate_public_url(url: str) -> None:
         parsed = urlsplit(url)
         port = parsed.port
     except ValueError as exc:
-        raise LLMError("图片 URL 非法", category="media") from exc
+        raise LLMError(
+            "图片 URL 非法",
+            category="media",
+            stage="url_admission",
+            reason="invalid_url",
+        ) from exc
     if parsed.scheme not in {"http", "https"}:
-        raise LLMError("图片 URL 只允许 HTTP(S)", category="media")
+        raise LLMError(
+            "图片 URL 只允许 HTTP(S)",
+            category="media",
+            stage="url_admission",
+            reason="scheme",
+        )
     if not parsed.hostname:
-        raise LLMError("图片 URL 缺少主机", category="media")
+        raise LLMError(
+            "图片 URL 缺少主机",
+            category="media",
+            stage="url_admission",
+            reason="missing_host",
+        )
     if parsed.username or parsed.password:
-        raise LLMError("图片 URL 不允许 userinfo", category="media")
+        raise LLMError(
+            "图片 URL 不允许 userinfo",
+            category="media",
+            stage="url_admission",
+            reason="userinfo",
+        )
     if port is not None and not 1 <= port <= 65535:
-        raise LLMError("图片 URL 端口非法", category="media")
+        raise LLMError(
+            "图片 URL 端口非法",
+            category="media",
+            stage="url_admission",
+            reason="invalid_port",
+        )
     host = parsed.hostname.lower()
     if host in {"localhost", "metadata.google.internal"} or host.endswith(".local"):
-        raise LLMError("图片 URL 指向本地主机", category="media")
+        raise LLMError(
+            "图片 URL 指向本地主机",
+            category="media",
+            stage="url_admission",
+            reason="local_host",
+        )
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
         literal = None
     if literal is not None and not is_public_ip(host):
-        raise LLMError("图片 URL 指向非公网地址", category="media")
+        raise LLMError(
+            "图片 URL 指向非公网地址",
+            category="media",
+            stage="url_admission",
+            reason="private_ip",
+        )
 
 
 def _verify_image(data: bytes, mime_type: str) -> None:
@@ -249,6 +447,8 @@ def _verify_image(data: bytes, mime_type: str) -> None:
             f"图片解码失败: {mime_type}",
             category="media",
             retryable=False,
+            stage="pillow_decode",
+            reason="decode_failed",
         ) from exc
 
 
@@ -259,10 +459,20 @@ def validate_image_bytes(data: bytes, mime_type: str, max_bytes: int) -> str:
     """
 
     if len(data) > max_bytes:
-        raise LLMError("图片超过单图大小上限", category="media")
+        raise LLMError(
+            "图片超过单图大小上限",
+            category="media",
+            stage="size_limit",
+            reason="single_image",
+        )
     actual = sniff_mime(data)
     if actual is None or actual not in _ALLOWED_MIME:
-        raise LLMError("图片格式不在白名单", category="media")
+        raise LLMError(
+            "图片格式不在白名单",
+            category="media",
+            stage="mime_signature",
+            reason="not_allowed",
+        )
     _verify_image(data, actual)
     return actual
 
@@ -278,7 +488,10 @@ def require_identity_encoding(headers: Mapping[str, str]) -> None:
     encodings = [item.strip().lower() for item in raw.split(",") if item.strip()]
     if any(item != "identity" for item in encodings):
         raise LLMError(
-            "响应使用了不被接受的压缩编码", category="media"
+            "响应使用了不被接受的压缩编码",
+            category="media",
+            stage="content_encoding",
+            reason="non_identity",
         )
 
 
@@ -290,6 +503,27 @@ def _declared_length(headers: Mapping[str, str]) -> int | None:
         return int(value)
     except ValueError:
         return None
+
+
+def _http_error_stage(exc: httpx.HTTPError) -> str:
+    stage = getattr(exc, "stage", None)
+    if isinstance(stage, str) and stage:
+        return stage
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return "tcp_tls_connect"
+    if isinstance(
+        exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout)
+    ):
+        return "http_response"
+    return "http_transport"
+
+
+def _http_error_reason(exc: httpx.HTTPError) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.ConnectError):
+        return "connect_error"
+    return "transport_error"
 
 
 def sniff_mime(data: bytes) -> str | None:

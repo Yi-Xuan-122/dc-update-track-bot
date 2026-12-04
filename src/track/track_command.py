@@ -53,10 +53,53 @@ async def is_admin_user(interaction: Interaction) -> bool:
 
     return False
 
+async def _safe_edit_original(
+    interaction: Interaction, *, event: str, **kwargs: Any
+) -> None:
+    """业务完成后更新原响应；失败只记录，不重复执行业务。"""
+
+    try:
+        await interaction.edit_original_response(**kwargs)
+    except Exception as exc:
+        log.warning(
+            "Track 交互最终响应失败 event=%s type=%s",
+            event,
+            type(exc).__name__,
+            extra={
+                "event": "track_interaction_response_failed",
+                "stage": event,
+                "exception_type": type(exc).__name__,
+            },
+        )
+
+
+async def _safe_followup(
+    interaction: Interaction, *, event: str, **kwargs: Any
+) -> None:
+    """业务完成后发送后续消息；失败只记录，不重复执行业务。"""
+
+    try:
+        await interaction.followup.send(**kwargs)
+    except Exception as exc:
+        log.warning(
+            "Track 交互最终响应失败 event=%s type=%s",
+            event,
+            type(exc).__name__,
+            extra={
+                "event": "track_interaction_response_failed",
+                "stage": event,
+                "exception_type": type(exc).__name__,
+            },
+        )
+
+
 async def send_admin_denied_message(interaction: Interaction):
     denied_text = "❌ 权限不足：只有 Bot 主人或配置在 ADMIN_IDS 中的用户可以使用此命令。"
     if interaction.response.is_done():
-        await interaction.followup.send(denied_text, ephemeral=True)
+        try:
+            await interaction.edit_original_response(content=denied_text)
+        except Exception:
+            await interaction.followup.send(denied_text, ephemeral=True)
     else:
         await interaction.response.send_message(denied_text, ephemeral=True)
 def _notification_failure_embed(bot: Any, update_text: str, processed: int, total: int, reason: str) -> discord.Embed:
@@ -76,6 +119,8 @@ def _notification_failure_embed(bot: Any, update_text: str, processed: int, tota
 class CommandGroup_bot(app_commands.Group): #查询BOT运行状态command    
     @app_commands.command(name="运行状态", description="查询目前Bot的运行状态，仅 Bot 主人/管理员可用")
     async def hello(self, interaction: discord.Interaction):
+        # is_owner 与 psutil 采样都可能阻塞，先完成首次响应。
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not await is_admin_user(interaction):
             await send_admin_denied_message(interaction)
             return
@@ -85,7 +130,8 @@ class CommandGroup_bot(app_commands.Group): #查询BOT运行状态command
         mem_available = mem.available / (1024*1024)
         mem_available_usage = (mem_available/ mem_total)*100   # 整个物理内存使用率
         process = psutil.Process(os.getpid())
-        cpu_usage = process.cpu_percent(interval=1)
+        # 采样必须放到线程中，避免阻塞事件循环影响其他交互的首次响应。
+        cpu_usage = await asyncio.to_thread(process.cpu_percent, 1)
 
         memory_info = process.memory_info()
         memory_mb = memory_info.rss / (1024 * 1024)  # 转换为MB
@@ -110,17 +156,17 @@ class CommandGroup_bot(app_commands.Group): #查询BOT运行状态command
         start_time_utc8 = bot.start_time.astimezone(utc_plus_8)
         start_time_str = start_time_utc8.strftime("%Y-%m-%d %H:%M:%S")
         embed.set_footer(text=f"机器人启动于: {start_time_str}")    
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await _safe_edit_original(interaction, event="status_done", embed=embed)
 
 @app_commands.command(name="重载bot设置", description="热重载 .env 与 LLM 提示词，仅 Bot 主人/管理员可用")
 @app_commands.guild_only()
 async def reload_bot_settings(interaction: discord.Interaction):
+    bot: Any = interaction.client
+    # 权限检查可能触发 application_info 请求；先确认交互再检查。
+    await interaction.response.defer(ephemeral=True)
     if not await is_admin_user(interaction):
         await send_admin_denied_message(interaction)
         return
-
-    bot: Any = interaction.client
-    await interaction.response.defer(ephemeral=True)
 
     try:
         reload_report = await bot.reload_runtime_settings()
@@ -143,13 +189,18 @@ async def reload_bot_settings(interaction: discord.Interaction):
         embed.add_field(name="日志级别", value=reload_report["log_level"], inline=True)
         embed.add_field(name="重载模块", value="\n".join(module_lines), inline=False)
         embed.set_footer(text=f"完成时间: {get_utc8_now_str()}")
-        await interaction.followup.send(embed=embed, ephemeral=True)
     except Exception as e:
         log.error(f"重载 Bot 设置失败: {e}", exc_info=True)
-        await interaction.followup.send(
-            f"❌ 重载失败：{e}\n请检查 .env、提示词文件或日志输出。",
-            ephemeral=True
+        await _safe_edit_original(
+            interaction,
+            event="reload_failed",
+            content=(
+                f"❌ 重载失败：{e}\n请检查 .env、提示词文件或日志输出。"
+            ),
         )
+        return
+    # 配置已经发布，最终响应失败不得被误报为业务失败。
+    await _safe_edit_original(interaction, event="reload_done", embed=embed)
 
 @app_commands.command(name="创建更新推流", description="为一个帖子开启更新订阅功能")
 async def create_update_feed(interaction: discord.Interaction):
@@ -206,13 +257,23 @@ async def create_update_feed(interaction: discord.Interaction):
             thread_channel.owner_id,
             safe_sql_error(err),
         )
-        await interaction.followup.send(
-            f"⚠️ 已创建更新推流，但新帖自动提醒状态更新失败（{safe_sql_error(err)}）。",
+        await _safe_followup(
+            interaction,
+            event="feed_create_notice_failed",
+            content=(
+                "⚠️ 已创建更新推流，但新帖自动提醒状态更新失败"
+                f"（{safe_sql_error(err)}）。"
+            ),
             ephemeral=True,
         )
 
     embed = discord.Embed(title=bot.EMBED_TITLE, description=bot.EMBED_TEXT, color=discord.Color.blue())
-    await interaction.followup.send(embed=embed, view=SubscriptionView())
+    await _safe_followup(
+        interaction,
+        event="feed_create_done",
+        embed=embed,
+        view=SubscriptionView(),
+    )
 
 
 @app_commands.command(name="查看订阅入口",description="查看当前帖子的订阅入口")
@@ -267,7 +328,9 @@ async def review_subscription(interaction: discord.Interaction):
 async def manage_subscription_panel(interaction: discord.Interaction):
     bot: Any = interaction.client
     user = interaction.user
-    
+    # 计数查询必须先经过首次响应，避免数据库等待占满 3 秒窗口。
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
     try:
         await check_and_create_user(bot.db_pool, user.id)
         thread_update_count, author_update_count = await count_update_notifications(
@@ -275,9 +338,12 @@ async def manage_subscription_panel(interaction: discord.Interaction):
         )
     except Exception as err:
         log.error("控制面板查询失败 user_id=%s error=%s", user.id, safe_sql_error(err))
-        await interaction.response.send_message(
-            f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
-            ephemeral=True,
+        await _safe_edit_original(
+            interaction,
+            event="panel_failed",
+            content=(
+                f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}"
+            ),
         )
         return
     
@@ -296,7 +362,9 @@ async def manage_subscription_panel(interaction: discord.Interaction):
     ).set_footer(text=f"将在5分钟后消失... |At {get_utc8_now_str()}")
     view = UserPanel()
 
-    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    await _safe_edit_original(
+        interaction, event="panel_done", embed=embed, view=view
+    )
 
 @app_commands.command(name="更新推流", description="为一个帖子发送更新推流") #更新推流command
 @app_commands.describe(

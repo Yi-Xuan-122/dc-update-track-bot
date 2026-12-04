@@ -8,6 +8,11 @@ import logging
 from typing import Any, AsyncIterator, Mapping
 
 from src.config import LLMSettings
+from src.core.diagnostics import (
+    exception_chain_types,
+    mark_logged,
+    was_logged,
+)
 from src.llm.media import MediaService, validate_image_bytes
 from src.llm.providers import create_provider
 from src.llm.transport import Transport, TransportConfig
@@ -228,28 +233,70 @@ class LLMService:
 
         async def resolve_image(image: ImagePart) -> ImagePart:
             nonlocal total_bytes
-            if image.url and image.data is None:
-                blob = await media.fetch(image.url)
-                total_bytes += len(blob.data)
-                if total_bytes > limit:
-                    raise LLMProtocolError("单次请求图片总量超过上限")
-                return ImagePart(
-                    data=blob.data,
-                    mime_type=blob.mime_type,
-                    label=image.label,
-                )
-            if image.data is not None:
-                actual_mime = validate_image_bytes(
-                    image.data,
-                    image.mime_type,
-                    media.settings.max_image_bytes,
-                )
-                total_bytes += len(image.data)
-                if total_bytes > limit:
-                    raise LLMProtocolError("单次请求图片总量超过上限")
-                if actual_mime != image.mime_type:
-                    return dataclasses.replace(image, mime_type=actual_mime)
-            return image
+            source = "url" if image.url and image.data is None else "data"
+            observed_bytes = len(image.data or b"")
+            try:
+                if image.url and image.data is None:
+                    blob = await media.fetch(image.url)
+                    observed_bytes = len(blob.data)
+                    total_bytes += observed_bytes
+                    if total_bytes > limit:
+                        raise LLMProtocolError(
+                            "单次请求图片总量超过上限",
+                            stage="agent_budget",
+                            reason="request_total",
+                        )
+                    return ImagePart(
+                        data=blob.data,
+                        mime_type=blob.mime_type,
+                        label=image.label,
+                    )
+                if image.data is not None:
+                    actual_mime = validate_image_bytes(
+                        image.data,
+                        image.mime_type,
+                        media.settings.max_image_bytes,
+                    )
+                    observed_bytes = len(image.data)
+                    total_bytes += observed_bytes
+                    if total_bytes > limit:
+                        raise LLMProtocolError(
+                            "单次请求图片总量超过上限",
+                            stage="agent_budget",
+                            reason="request_total",
+                        )
+                    if actual_mime != image.mime_type:
+                        return dataclasses.replace(image, mime_type=actual_mime)
+                return image
+            except LLMError as exc:
+                stage = getattr(exc, "stage", None) or "media_fetch"
+                reason = getattr(exc, "reason", None) or "fetch_failed"
+                if not was_logged(exc):
+                    log.warning(
+                        "LLM 请求图片解析失败 stage=%s reason=%s error_code=%s "
+                        "retryable=%s source=%s bytes=%s limit=%s",
+                        stage,
+                        reason,
+                        exc.category,
+                        exc.retryable,
+                        source,
+                        observed_bytes,
+                        limit,
+                        extra={
+                            "event": "llm_image_resolution_failed",
+                            "stage": stage,
+                            "reason": reason,
+                            "error_code": exc.category,
+                            "retryable": exc.retryable,
+                            "exception_type": type(exc).__name__,
+                            "exception_chain": exception_chain_types(exc),
+                            "source": source,
+                            "bytes": observed_bytes,
+                            "limit": limit,
+                        },
+                    )
+                    mark_logged(exc)
+                raise
 
         messages: list[Message] = []
         for message in request.messages:

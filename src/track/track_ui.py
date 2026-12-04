@@ -38,6 +38,46 @@ def _thread_and_guild(interaction: discord.Interaction) -> tuple[int | None, int
     return channel.id, guild.id if guild is not None else 0
 
 
+async def _safe_edit_original(
+    interaction: discord.Interaction, *, event: str, **kwargs: Any
+) -> None:
+    """业务已经提交后更新原消息；响应失败只记录，不回滚业务。"""
+
+    try:
+        await interaction.edit_original_response(**kwargs)
+    except Exception as exc:
+        log.warning(
+            "Track 组件最终响应失败 event=%s type=%s",
+            event,
+            type(exc).__name__,
+            extra={
+                "event": "track_interaction_response_failed",
+                "stage": event,
+                "exception_type": type(exc).__name__,
+            },
+        )
+
+
+async def _safe_followup(
+    interaction: discord.Interaction, *, event: str, **kwargs: Any
+) -> None:
+    """业务已经提交后发送后续消息；响应失败只记录，不回滚业务。"""
+
+    try:
+        await interaction.followup.send(**kwargs)
+    except Exception as exc:
+        log.warning(
+            "Track 组件最终响应失败 event=%s type=%s",
+            event,
+            type(exc).__name__,
+            extra={
+                "event": "track_interaction_response_failed",
+                "stage": event,
+                "exception_type": type(exc).__name__,
+            },
+        )
+
+
 # --- 创建更新推流UI ---
 class SubscriptionView(ui.View):
     def __init__(self):
@@ -49,7 +89,9 @@ class SubscriptionView(ui.View):
         user_id = interaction.user.id
         thread_id, guild_id = _thread_and_guild(interaction)
         if thread_id is None:
-            await interaction.followup.send("❌ 无法获取当前频道。", ephemeral=True)
+            await interaction.response.send_message(
+                "❌ 无法获取当前频道。", ephemeral=True
+            )
             return
 
         new_status = None
@@ -84,11 +126,26 @@ class SubscriptionView(ui.View):
             return
 
         if new_status is True:
-            await interaction.followup.send("✅ 已订阅发行版更新通知！", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="subscribe_release_done",
+                content="✅ 已订阅发行版更新通知！",
+                ephemeral=True,
+            )
         elif new_status is False:
-            await interaction.followup.send("❌ 已取消订阅发行版更新通知！", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="subscribe_release_cancelled",
+                content="❌ 已取消订阅发行版更新通知！",
+                ephemeral=True,
+            )
         else:
-            await interaction.followup.send("⚠️ 无法确定订阅状态，请稍后再试。或联系开发者", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="subscribe_release_unknown",
+                content="⚠️ 无法确定订阅状态，请稍后再试。或联系开发者",
+                ephemeral=True,
+            )
 
 
     @ui.button(label="订阅测试版", style=discord.ButtonStyle.secondary, custom_id="subscribe_test_button") # UI:订阅测试
@@ -97,7 +154,9 @@ class SubscriptionView(ui.View):
         user_id = interaction.user.id
         thread_id, guild_id = _thread_and_guild(interaction)
         if thread_id is None:
-            await interaction.followup.send("❌ 无法获取当前频道。", ephemeral=True)
+            await interaction.response.send_message(
+                "❌ 无法获取当前频道。", ephemeral=True
+            )
             return
         new_status = None
         await interaction.response.defer()
@@ -131,11 +190,26 @@ class SubscriptionView(ui.View):
             return
 
         if new_status is True:
-            await interaction.followup.send("✅ 已订阅测试版更新通知！", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="subscribe_test_done",
+                content="✅ 已订阅测试版更新通知！",
+                ephemeral=True,
+            )
         elif new_status is False:
-            await interaction.followup.send("❌ 已取消订阅测试版更新通知！", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="subscribe_test_cancelled",
+                content="❌ 已取消订阅测试版更新通知！",
+                ephemeral=True,
+            )
         else:
-            await interaction.followup.send("⚠️ 无法确定订阅状态，请稍后再试。或联系开发者", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="subscribe_test_unknown",
+                content="⚠️ 无法确定订阅状态，请稍后再试。或联系开发者",
+                ephemeral=True,
+            )
 
     @ui.button(label="关注作者", style=discord.ButtonStyle.success, custom_id="follow_author_button") # UI:关注作者
     async def follow_author(self, interaction: discord.Interaction, button: ui.Button):
@@ -179,11 +253,26 @@ class SubscriptionView(ui.View):
             return
 
         if new_status is True:
-            await interaction.followup.send("✅ 已关注作者！", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="follow_author_done",
+                content="✅ 已关注作者！",
+                ephemeral=True,
+            )
         elif new_status is False:
-            await interaction.followup.send("❌ 已取消关注作者！", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="follow_author_cancelled",
+                content="❌ 已取消关注作者！",
+                ephemeral=True,
+            )
         else:
-            await interaction.followup.send("⚠️ 无法确定关注状态，请稍后再试。或联系开发者", ephemeral=True)
+            await _safe_followup(
+                interaction,
+                event="follow_author_unknown",
+                content="⚠️ 无法确定关注状态，请稍后再试。或联系开发者",
+                ephemeral=True,
+            )
 
 # --- DM:管理关系 ---
 class ManagementPaginatorView(ui.View):
@@ -329,7 +418,8 @@ class ManagementPaginatorView(ui.View):
         await interaction.response.defer()
 
     async def delete_callback(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
+        # 管理面板本身是私有消息；更新原消息而不是新建 thinking 消息。
+        await interaction.response.defer()
         if not self.select_menu.values:
             await interaction.followup.send("⚠️ 你没有选择任何项目。", ephemeral=True)
             return
@@ -347,22 +437,29 @@ class ManagementPaginatorView(ui.View):
                 await cursor.execute(sql, params)
                 await conn.commit()
 
-            self.total_item_count -= len(ids_to_process)
-            self.total_pages = max(0, (self.total_item_count - 1) // self.bot.UPDATES_PER_PAGE)
-            if self.current_page > self.total_pages:
-                self.current_page = self.total_pages
-            self.select_menu.values.clear()
-            await self._fetch_page_data()
-            self.update_view()
-            embed = self.create_embed()
-            await interaction.edit_original_response(embed=embed, view=self)
-
         except Exception as err:
             log.error("delete_callback 数据库错误 error=%s", safe_sql_error(err))
             await interaction.followup.send(
                 f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
                 ephemeral=True,
             )
+            return
+
+        # 删除已经提交，以下仅刷新展示。
+        self.total_item_count -= len(ids_to_process)
+        self.total_pages = max(0, (self.total_item_count - 1) // self.bot.UPDATES_PER_PAGE)
+        if self.current_page > self.total_pages:
+            self.current_page = self.total_pages
+        self.select_menu.values.clear()
+        await self._fetch_page_data()
+        self.update_view()
+        embed = self.create_embed()
+        await _safe_edit_original(
+            interaction,
+            event="subscription_delete_done",
+            embed=embed,
+            view=self,
+        )
 
     async def page_callback(self, interaction: discord.Interaction):
         custom_id = _custom_id(interaction)
@@ -611,17 +708,21 @@ class UpdatesPaginatorView(ui.View):
         await interaction.response.defer()
     
     async def initial_choice_callback(self, interaction: discord.Interaction):
+        # 分页数据来自数据库，必须先确认组件交互，再更新原消息。
+        await interaction.response.defer()
         custom_id = _custom_id(interaction)
         self.current_view_state = 'threads' if custom_id == 'view_thread_updates' else 'authors'
         self.current_page = 0
         await self._update_and_respond(interaction)
         
     async def go_back_callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         self.current_view_state = 'initial'
         self.current_page = 0
         await self._update_and_respond(interaction)
-
+        
     async def page_callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         custom_id = _custom_id(interaction)
         if custom_id == 'page_first': self.current_page = 0
         elif custom_id == 'page_prev': self.current_page = max(0, self.current_page - 1)
@@ -651,18 +752,6 @@ class UpdatesPaginatorView(ui.View):
                     sql = f"DELETE FROM follower_thread_notifications WHERE follower_id = %s AND thread_id IN ({','.join(['%s']*len(thread_ids_to_delete))})"
                     await cursor.execute(sql, (self.user_id, *thread_ids_to_delete))
                 await conn.commit()
-            
-            if self.current_view_state == 'threads' and thread_ids_to_update:
-                self.thread_updates_count -= len(thread_ids_to_update)
-            elif self.current_view_state == 'authors' and thread_ids_to_delete:
-                self.author_updates_count -= len(thread_ids_to_delete)
-
-            new_total_items = self.thread_updates_count if self.current_view_state == 'threads' else self.author_updates_count
-            new_total_pages = max(0, (new_total_items - 1) // self.bot.UPDATES_PER_PAGE)
-            if self.current_page > new_total_pages:
-                self.current_page = new_total_pages
-            self.select_menu.values.clear()
-            await self._update_and_respond(interaction)
 
         except Exception as err:
             log.error("mark_selected 数据库错误 error=%s", safe_sql_error(err))
@@ -670,39 +759,72 @@ class UpdatesPaginatorView(ui.View):
                 f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
                 ephemeral=True,
             )
+            return
+
+        # 已读状态已经提交，以下仅刷新展示。
+        if self.current_view_state == 'threads' and thread_ids_to_update:
+            self.thread_updates_count -= len(thread_ids_to_update)
+        elif self.current_view_state == 'authors' and thread_ids_to_delete:
+            self.author_updates_count -= len(thread_ids_to_delete)
+
+        new_total_items = self.thread_updates_count if self.current_view_state == 'threads' else self.author_updates_count
+        new_total_pages = max(0, (new_total_items - 1) // self.bot.UPDATES_PER_PAGE)
+        if self.current_page > new_total_pages:
+            self.current_page = new_total_pages
+        self.select_menu.values.clear()
+        try:
+            await self._update_and_respond(interaction)
+        except Exception as err:
+            log.warning(
+                "已读状态已提交但面板刷新失败 error=%s",
+                safe_sql_error(err),
+            )
 
     async def mark_all_as_read_callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        
+        if self.current_view_state not in {'threads', 'authors'}:
+            await interaction.followup.send(
+                "未知视图状态，操作已取消。", ephemeral=True
+            )
+            return
+
         try:
             async with self.bot.db_pool.acquire() as conn, conn.cursor() as cursor:
                 if self.current_view_state == 'threads':
                     await cursor.execute("UPDATE thread_subscriptions SET has_new_update = FALSE WHERE user_id = %s", (self.user_id,))
                     self.thread_updates_count = 0
-                elif self.current_view_state == 'authors':
+                else:
                     await cursor.execute("DELETE FROM follower_thread_notifications WHERE follower_id = %s", (self.user_id,))
                     self.author_updates_count = 0
-                else:
-                    await interaction.followup.send("未知视图状态，操作已取消。", ephemeral=True)
-                    return
                 await conn.commit()
-
-            self.current_view_state = 'initial'
-            self.current_page = 0
-            
-            embed = await self.create_embed()
-            self.update_view()
-            await interaction.edit_original_response(embed=embed, view=self)
 
         except Exception as err:
             log.error(
                 "mark_all_as_read 数据库错误 error=%s", safe_sql_error(err)
             )
-            await interaction.edit_original_response(
-                content=f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
+            await _safe_edit_original(
+                interaction,
+                event="mark_all_failed",
+                content=(
+                    f"❌ {error_text('database')}\n"
+                    f"错误编号: {safe_sql_error(err)}"
+                ),
                 view=None,
                 embed=None,
             )
+            return
+
+        # 已读状态已经提交，以下仅刷新展示。
+        self.current_view_state = 'initial'
+        self.current_page = 0
+        embed = await self.create_embed()
+        self.update_view()
+        await _safe_edit_original(
+            interaction,
+            event="mark_all_done",
+            embed=embed,
+            view=self,
+        )
 
 # --- DM:用户控制面板UI ---
 class UserPanel(ui.View):
@@ -772,6 +894,8 @@ class UserPanel(ui.View):
     @ui.button(label="刷新", style=discord.ButtonStyle.success, emoji="🔄", row=1)
     async def refresh_panel(self, interaction: discord.Interaction, button: ui.Button):
         bot: Any = interaction.client
+        # 组件交互先 defer 为原消息更新，数据库失败时保留原面板。
+        await interaction.response.defer()
         try:
             thread_count, author_count = await count_update_notifications(
                 bot.db_pool, interaction.user.id
@@ -781,14 +905,19 @@ class UserPanel(ui.View):
                                     .replace("{{author_update_number}}", str(author_count))
             embed = discord.Embed(title=bot.DM_PANEL_TITLE, description=desc, color=discord.Color.blurple())\
                            .set_footer(text=f"将在5分钟后消失... |At {get_utc8_now_str()}")
-            await interaction.response.edit_message(embed=embed, view=self)
         except Exception as err:
             log.error("刷新控制面板失败 error=%s", safe_sql_error(err))
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
                 ephemeral=True,
-                delete_after=10,
             )
+            return
+        await _safe_edit_original(
+            interaction,
+            event="panel_refresh_done",
+            embed=embed,
+            view=self,
+        )
 
 # --- 追踪新帖子的UI ---
 class TrackNewThreadView(ui.View):
@@ -859,10 +988,20 @@ class TrackNewThreadView(ui.View):
         original_embed.description = description
         original_embed.color = discord.Color.green()
         original_embed.set_footer(text=f"操作者: {interaction.user.mention} | At:{get_utc8_now_str()}")
-        await interaction.edit_original_response(embed=original_embed, view=None)
+        await _safe_edit_original(
+            interaction,
+            event="track_choice_yes_panel",
+            embed=original_embed,
+            view=None,
+        )
         #开始创建订阅入口
         followup_embed = discord.Embed(title=bot.EMBED_TITLE, description=bot.EMBED_TEXT, color=discord.Color.blue())
-        await interaction.followup.send(embed=followup_embed, view=SubscriptionView())
+        await _safe_followup(
+            interaction,
+            event="track_choice_yes_done",
+            embed=followup_embed,
+            view=SubscriptionView(),
+        )
 
     @ui.button(label="否",style=discord.ButtonStyle.danger, custom_id="track_thread_choice_no")
     async def no_button(self, interaction: discord.Interaction, button: ui.Button):
@@ -878,11 +1017,13 @@ class TrackNewThreadView(ui.View):
     async def never_button(self, interaction: discord.Interaction, button: ui.Button):
         bot: Any = interaction.client
         user_id = interaction.user.id
+        # 先确认组件交互，再执行数据库写入。
+        await interaction.response.defer()
         try:
             await set_track_new_thread(bot.db_pool, user_id, False)
         except Exception as err:
             log.error("新帖提醒关闭失败 user_id=%s error=%s", user_id, safe_sql_error(err))
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"❌ {error_text('database')}\n错误编号: {safe_sql_error(err)}",
                 ephemeral=True,
             )
@@ -895,12 +1036,17 @@ class TrackNewThreadView(ui.View):
         original_embed.description = "🔴 操作成功:\n\n好的，以后在您发布的新帖子中将不再自动提醒您。但您仍然可以随时使用 `/创建更新推流` 指令来手动为您的帖子启用创建更新推流\n-# (使用指令后将取消您的不再提醒状态)"
         original_embed.color = discord.Color.dark_grey()
         original_embed.set_footer(text=f"操作者: {interaction.user.mention} | {get_utc8_now_str()}")
-        await interaction.response.edit_message(embed=original_embed, view=None)
+        await _safe_edit_original(
+            interaction,
+            event="track_never_done",
+            embed=original_embed,
+            view=None,
+        )
 
 # --- 添加权限组UI ---
-class AddPermissionModal(discord.ui.Modal, title="添加权限用户"):
+class AddPermissionModal(discord.ui.Modal):
     def __init__(self, parent_view: 'PermissionManageView'):
-        super().__init__(timeout=300)
+        super().__init__(title="添加权限用户", timeout=300)
         self.parent_view = parent_view
 
     user_id_input = discord.ui.TextInput(
@@ -929,21 +1075,33 @@ class AddPermissionModal(discord.ui.Modal, title="添加权限用户"):
                 target_id,
             )
         except TrackError as err:
-            await interaction.followup.send(
-                f"❌ {error_text(err.code)}", ephemeral=True
+            await _safe_edit_original(
+                interaction,
+                event="permission_add_rejected",
+                content=f"❌ {error_text(err.code)}",
             )
             return
         except Exception as e:
             log.error("AddPermissionModal 数据库错误 error=%s", safe_sql_error(e))
-            await interaction.followup.send(
-                f"❌ {error_text('database')}", ephemeral=True
+            await _safe_edit_original(
+                interaction,
+                event="permission_add_failed",
+                content=f"❌ {error_text('database')}",
             )
             return
 
-        await interaction.followup.send(
-            f"✅ 成功将 `{target_id}` 添加到权限组。", ephemeral=True
+        await _safe_edit_original(
+            interaction,
+            event="permission_add_done",
+            content=f"✅ 成功将 `{target_id}` 添加到权限组。",
         )
-        await self.parent_view.update_view(interaction, use_followup=True)
+        try:
+            await self.parent_view.update_view(interaction, use_followup=True)
+        except Exception as view_err:
+            log.warning(
+                "权限添加已提交但面板刷新失败 error=%s",
+                safe_sql_error(view_err),
+            )
 
 # --- 帖子的权限组管理UI ---
 class PermissionManageView(discord.ui.View):
@@ -962,7 +1120,13 @@ class PermissionManageView(discord.ui.View):
         self.add_item(self.select_menu)
         self.add_item(self.remove_button)
 
-    async def update_view(self,interaction:discord.Interaction,use_followup:bool = False):
+    async def update_view(
+        self,
+        interaction: discord.Interaction,
+        use_followup: bool = False,
+        *,
+        deferred: bool = False,
+    ):
         self.current_permissions = await self.fetch_permissions()
         if (
             self.selected_user_to_remove is not None
@@ -983,6 +1147,8 @@ class PermissionManageView(discord.ui.View):
             if message is None:
                 return
             await interaction.followup.edit_message(message_id=message.id, embed=embed, view=self)
+        elif deferred:
+            await interaction.edit_original_response(embed=embed, view=self)
         else:
             await interaction.response.edit_message(embed=embed, view=self)
 
@@ -1050,16 +1216,16 @@ class PermissionManageView(discord.ui.View):
 
     def create_select_menu(self) -> discord.ui.Select:
             async def select_callback(interaction: discord.Interaction):
+                # 选择器需要先 defer，再读取权限组并更新原消息。
+                await interaction.response.defer()
                 selected_value = self.select_menu.values[0]
                 if selected_value == "placeholder_empty":
-                    await interaction.response.defer()
                     return
                 try:
                     self.selected_user_to_remove = int(selected_value)
                 except ValueError:
-                    await interaction.response.defer()
                     return
-                await self.update_view(interaction, use_followup=False)
+                await self.update_view(interaction, deferred=True)
             select = discord.ui.Select(
                 placeholder="选择一个要移除的目标...",
                 options=self._create_select_options(),
@@ -1090,7 +1256,13 @@ class PermissionManageView(discord.ui.View):
                         f"❌ {error_text(err.code)}", ephemeral=True
                     )
                     self.selected_user_to_remove = None
-                    await self.update_view(interaction, use_followup=True)
+                    try:
+                        await self.update_view(interaction, deferred=True)
+                    except Exception as view_err:
+                        log.warning(
+                            "权限移除被拒绝后面板刷新失败 error=%s",
+                            safe_sql_error(view_err),
+                        )
                     return
                 except Exception as e:
                     log.error("remove_callback 数据库错误 error=%s", safe_sql_error(e))
@@ -1099,9 +1271,15 @@ class PermissionManageView(discord.ui.View):
                     )
                     return
 
-                # 重置选择状态
+                # 重置选择状态；移除已经提交，面板刷新失败不得误报为数据库失败。
                 self.selected_user_to_remove = None
-                await self.update_view(interaction,use_followup=True)
+                try:
+                    await self.update_view(interaction, deferred=True)
+                except Exception as view_err:
+                    log.warning(
+                        "权限移除已提交但面板刷新失败 error=%s",
+                        safe_sql_error(view_err),
+                    )
 
             button = discord.ui.Button(label="移除", style=discord.ButtonStyle.red, emoji="📤", disabled=True)
             button.callback = remove_callback

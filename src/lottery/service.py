@@ -15,6 +15,7 @@ import json
 import logging
 import random
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping, Sequence
@@ -23,6 +24,7 @@ import discord
 import httpx
 
 from src.config import UTC_PLUS_8, get_config
+from src.core.diagnostics import bounded_summary, exception_chain_types
 from src.llm import (
     FinishReason,
     LLMRequest,
@@ -30,6 +32,13 @@ from src.llm import (
     Message,
     Role,
     TextPart,
+)
+from src.llm.types import (
+    LLMAuthError,
+    LLMConfigError,
+    LLMError,
+    LLMRateLimitError,
+    LLMTimeoutError,
 )
 from src.lottery.models import (
     PUBLIC_LOTTERY_STATES,
@@ -174,28 +183,183 @@ def extract_json_object_text(text: str) -> str | None:
 def normalize_quiz_payload(data: Mapping[str, Any]) -> dict[str, Any]:
     question = str(data.get("question", "")).strip()
     if not question:
-        raise LotteryConfigError("LLM 题目内容为空。")
+        raise LotteryConfigError("LLM 题目内容为空。", reason="question_empty")
     if len(question) > QUIZ_QUESTION_MAX_LENGTH:
-        raise LotteryConfigError("LLM 题目内容超出 Discord 显示限制。")
+        raise LotteryConfigError(
+            "LLM 题目内容超出 Discord 显示限制。", reason="question_too_long"
+        )
     options_raw = data.get("options")
-    if not isinstance(options_raw, list) or len(options_raw) != 4:
-        raise LotteryConfigError("LLM 题目选项无效。")
+    if not isinstance(options_raw, list):
+        raise LotteryConfigError("LLM 题目选项无效。", reason="options_type")
+    if len(options_raw) != 4:
+        raise LotteryConfigError("LLM 题目选项无效。", reason="options_count")
     options: list[str] = []
     for option in options_raw:
         if not isinstance(option, str):
-            raise LotteryConfigError("LLM 题目选项无效。")
+            raise LotteryConfigError(
+                "LLM 题目选项无效。", reason="options_type"
+            )
         cleaned = option.strip()
         if not cleaned:
-            raise LotteryConfigError("LLM 题目选项无效。")
+            raise LotteryConfigError(
+                "LLM 题目选项无效。", reason="options_empty"
+            )
         if len(cleaned) > QUIZ_OPTION_MAX_LENGTH:
-            raise LotteryConfigError("LLM 题目选项超出 Discord 组件限制。")
+            raise LotteryConfigError(
+                "LLM 题目选项超出 Discord 组件限制。",
+                reason="options_too_long",
+            )
         options.append(cleaned)
     if len(set(options)) != 4:
-        raise LotteryConfigError("LLM 题目选项存在重复。")
+        raise LotteryConfigError(
+            "LLM 题目选项存在重复。", reason="options_duplicate"
+        )
     answer = data.get("answer")
     if not isinstance(answer, str) or answer.strip() not in options:
-        raise LotteryConfigError("LLM 题目答案无效。")
+        raise LotteryConfigError(
+            "LLM 题目答案无效。", reason="answer_not_in_options"
+        )
     return {"question": question, "options": options, "answer": answer.strip()}
+
+
+_QUIZ_PAYLOAD_REASONS = frozenset(
+    {
+        "question_empty",
+        "question_too_long",
+        "options_count",
+        "options_type",
+        "options_empty",
+        "options_duplicate",
+        "options_too_long",
+        "answer_not_in_options",
+        "not_object",
+    }
+)
+
+
+def _quiz_stage_for_exception(exc: BaseException) -> str:
+    if isinstance(exc, LotteryConfigError):
+        reason = getattr(exc, "reason", "")
+        if reason == "finish_reason":
+            return "finish_reason"
+        if reason in {"empty_body", "json_extract"}:
+            return "json_extract"
+        if reason in _QUIZ_PAYLOAD_REASONS:
+            return "payload_validation"
+        return "payload_validation"
+    if isinstance(exc, json.JSONDecodeError):
+        return "json_decode"
+    if isinstance(exc, LLMConfigError):
+        return "request_build"
+    if isinstance(exc, LLMTimeoutError):
+        return "request_transport"
+    if isinstance(exc, (LLMAuthError, LLMRateLimitError)):
+        return "upstream_response"
+    if isinstance(exc, LLMError):
+        message = getattr(exc, "message", "")
+        if exc.category == "config" or message == "请求体超过上限":
+            return "request_build"
+        if exc.category == "timeout":
+            return "request_transport"
+        if message.startswith(("LLM 网络错误", "LLM 流式网络错误")):
+            return "request_transport"
+        if exc.status is not None:
+            return "upstream_response"
+        if exc.category == "protocol":
+            return "response_protocol"
+        return "upstream_response"
+    if isinstance(exc, (httpx.HTTPError, TimeoutError, OSError)):
+        return "request_transport"
+    if isinstance(exc, ValueError):
+        return "request_build"
+    return "unexpected"
+
+
+def _find_json_error(exc: BaseException) -> json.JSONDecodeError | None:
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None:
+        marker = id(current)
+        if marker in seen:
+            return None
+        seen.add(marker)
+        if isinstance(current, json.JSONDecodeError):
+            return current
+        nested = current.__cause__ or current.__context__
+        current = nested if isinstance(nested, BaseException) else None
+    return None
+
+
+def _quiz_provider_model(llm: Any) -> tuple[str | None, str | None]:
+    provider = getattr(llm, "provider", None)
+    settings = getattr(llm, "settings", None)
+    provider_name = getattr(provider, "format_name", None) or getattr(
+        settings, "format", None
+    )
+    model = getattr(provider, "model", None) or getattr(settings, "model", None)
+    return (
+        str(provider_name)[:64] if provider_name else None,
+        str(model)[:128] if model else None,
+    )
+
+
+def _log_quiz_failure(
+    *,
+    attempt: int,
+    stage: str,
+    exc: BaseException,
+    started: float,
+    llm: Any = None,
+    result: Any = None,
+) -> None:
+    provider, model = _quiz_provider_model(llm)
+    json_error = _find_json_error(exc)
+    error_summary = (
+        bounded_summary(str(exc)) if isinstance(exc, LotteryConfigError) else None
+    )
+    category = getattr(exc, "category", None)
+    status = getattr(exc, "status", None)
+    retryable = getattr(exc, "retryable", None)
+    finish_reason = getattr(result, "finish_reason", None)
+    finish_value = (
+        finish_reason.value if isinstance(finish_reason, FinishReason) else None
+    )
+    response_text_length = (
+        len(getattr(result, "text", "") or "") if result is not None else None
+    )
+    fields: dict[str, Any] = {
+        "event": "lottery_quiz_generation_failed",
+        "attempt": attempt,
+        "stage": stage,
+        "provider": provider,
+        "model": model,
+        "http_status": status,
+        "error_code": category or "quiz",
+        "reason": getattr(exc, "reason", None)
+        or ("json_decode" if json_error is not None else None),
+        "retryable": retryable,
+        "exception_type": type(exc).__name__,
+        "exception_chain": exception_chain_types(exc),
+        "error_summary": error_summary,
+        "finish_reason": finish_value,
+        "response_text_length": response_text_length,
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+    }
+    if json_error is not None:
+        fields["json_line"] = json_error.lineno
+        fields["json_column"] = json_error.colno
+        fields["json_position"] = json_error.pos
+    log.warning(
+        "Lottery 题目生成失败 attempt=%s stage=%s provider=%s model=%s "
+        "status=%s type=%s",
+        attempt,
+        stage,
+        provider,
+        model,
+        status,
+        type(exc).__name__,
+        extra=fields,
+    )
 
 
 @dataclass(frozen=True)
@@ -448,11 +612,33 @@ class LotteryService:
         return value.astimezone(UTC_PLUS_8)
 
     async def generate_quiz_question(self) -> dict[str, Any]:
-        llm = self._llm_service_factory()
-        request = build_quiz_generation_request()
-        last_error: Exception | None = None
+        started = time.monotonic()
         try:
-            for attempt in range(3):
+            llm = self._llm_service_factory()
+        except Exception as exc:
+            _log_quiz_failure(
+                attempt=0,
+                stage="llm_service_init",
+                exc=exc,
+                started=started,
+            )
+            raise
+        try:
+            request = build_quiz_generation_request()
+        except Exception as exc:
+            _log_quiz_failure(
+                attempt=0,
+                stage="request_build",
+                exc=exc,
+                started=started,
+                llm=llm,
+            )
+            raise
+        last_error: Exception | None = None
+        attempt = 0
+        try:
+            for attempt in range(1, 4):
+                result = None
                 try:
                     result = await llm.complete(request)
                     if result.finish_reason not in {
@@ -460,25 +646,50 @@ class LotteryService:
                         FinishReason.STOP_SEQUENCE,
                     }:
                         raise LotteryConfigError(
-                            "LLM 未正常结束，拒绝使用不完整题目。"
+                            "LLM 未正常结束，拒绝使用不完整题目。",
+                            reason="finish_reason",
                         )
                     json_text = extract_json_object_text(result.text)
                     if not json_text:
-                        raise LotteryConfigError("LLM 返回格式错误，无法解析题目。")
+                        reason = (
+                            "empty_body"
+                            if not (result.text or "").strip()
+                            else "json_extract"
+                        )
+                        raise LotteryConfigError(
+                            "LLM 返回格式错误，无法解析题目。",
+                            reason=reason,
+                        )
                     data = json.loads(json_text)
                     if not isinstance(data, dict):
-                        raise LotteryConfigError("LLM 返回的不是 JSON 对象。")
+                        raise LotteryConfigError(
+                            "LLM 返回的不是 JSON 对象。", reason="not_object"
+                        )
                     return normalize_quiz_payload(data)
                 except Exception as exc:
                     last_error = exc
-                    log.warning(
-                        "生成抽奖题目失败 attempt=%s",
-                        attempt + 1,
-                        extra={"event": "lottery_quiz_generation_failed"},
+                    _log_quiz_failure(
+                        attempt=attempt,
+                        stage=_quiz_stage_for_exception(exc),
+                        exc=exc,
+                        started=started,
+                        llm=llm,
+                        result=result,
                     )
         finally:
-            await llm.close()
+            try:
+                await llm.close()
+            except Exception as exc:
+                _log_quiz_failure(
+                    attempt=attempt,
+                    stage="service_close",
+                    exc=exc,
+                    started=started,
+                    llm=llm,
+                )
+                raise
         raise LotteryConfigError("生成题目失败，请稍后重试。") from last_error
+
 
     async def create_preview(
         self,

@@ -10,6 +10,7 @@ from src.core.blacklist import (
     SilentBlacklist,
     get_silent_blacklist,
 )
+from src.core.diagnostics import exception_chain_types
 from src.llm import MediaService
 from src.llm.types import ImagePart
 
@@ -121,7 +122,16 @@ class DiscordTool(BaseTool):
                 "",
             )
         except Exception as e:
-            log.error(f"Failed to fetch image: {e}")
+            log.error(
+                "图片下载失败 type=%s chain=%s",
+                type(e).__name__,
+                exception_chain_types(e),
+                extra={
+                    "event": "discord_tool_image_failed",
+                    "exception_type": type(e).__name__,
+                    "exception_chain": exception_chain_types(e),
+                },
+            )
             return None, f"download_failed ({type(e).__name__})"
 
     async def _get_raw_user_data_and_urls(
@@ -140,7 +150,16 @@ class DiscordTool(BaseTool):
         except discord.NotFound:
             return None
         except Exception as e:
-            log.error(f"Raw API Fetch Error: {e}")
+            log.error(
+                "Discord 原始用户接口失败 type=%s chain=%s",
+                type(e).__name__,
+                exception_chain_types(e),
+                extra={
+                    "event": "discord_tool_raw_api_failed",
+                    "exception_type": type(e).__name__,
+                    "exception_chain": exception_chain_types(e),
+                },
+            )
             return None
 
         # 2. 手动拼接 Avatar URL

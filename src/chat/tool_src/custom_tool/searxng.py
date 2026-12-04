@@ -3,6 +3,7 @@ import json
 import logging
 from src.chat.tool_src.tool_base import BaseTool
 from src.config import get_config
+from src.core.diagnostics import exception_chain_types
 
 log = logging.getLogger(__name__)
 
@@ -125,9 +126,18 @@ class SearxngTool(BaseTool):
                     data = json.loads(bytes(body).decode("utf-8"))
 
         except Exception as e:
-            log.error(f"SearXNG error: {e}")
+            log.error(
+                "SearXNG 请求失败 type=%s chain=%s",
+                type(e).__name__,
+                exception_chain_types(e),
+                extra={
+                    "event": "searxng_failed",
+                    "exception_type": type(e).__name__,
+                    "exception_chain": exception_chain_types(e),
+                },
+            )
             return {
-                "error": str(e),
+                "error": "search_failed",
                 "results": []
             }
 

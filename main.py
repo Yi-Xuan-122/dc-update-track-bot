@@ -19,12 +19,15 @@ def _bootstrap_log(message: str) -> None:
 
 
 def main() -> int:
-    from src.config import ConfigError, load_config
+    from src.config import ConfigError, load_config, set_config
     from src.core.logging import LoggingRuntime
 
     runtime: LoggingRuntime | None = None
     try:
+        # load_config 只构造并校验快照，不发布全局配置。组合根必须在
+        # 任何服务构造之前显式发布，供运行期的 get_config() 读取。
         config = load_config()
+        set_config(config)
     except ConfigError as exc:
         _bootstrap_log(f"配置无效: {exc}")
         return 2

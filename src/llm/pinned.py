@@ -30,6 +30,14 @@ def is_public_ip(value: str) -> bool:
     return address.is_global
 
 
+def pinned_connect_error(message: str, stage: str) -> httpx.ConnectError:
+    """构造带阶段标记的普通 ConnectError，保持下游异常类型不变。"""
+
+    error = httpx.ConnectError(message)
+    setattr(error, "stage", stage)
+    return error
+
+
 class PinnedTransport(httpx.AsyncBaseTransport):
     """把域名解析为已校验 IP 后再连接，并保留原 Host 与 TLS SNI。"""
 
@@ -59,7 +67,14 @@ class PinnedTransport(httpx.AsyncBaseTransport):
             content=content,
             extensions=extensions,
         )
-        return await self._inner.handle_async_request(pinned)
+        try:
+            return await self._inner.handle_async_request(pinned)
+        except httpx.ConnectTimeout as exc:
+            setattr(exc, "stage", "tcp_tls_connect")
+            raise
+        except httpx.ConnectError as exc:
+            setattr(exc, "stage", "tcp_tls_connect")
+            raise
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -67,14 +82,16 @@ class PinnedTransport(httpx.AsyncBaseTransport):
 
 async def _resolve_public(host: str, port: int) -> str:
     if not host:
-        raise httpx.ConnectError("目标主机为空")
+        raise pinned_connect_error("目标主机为空", "url_admission")
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
         literal = None
     if literal is not None:
         if not is_public_ip(host):
-            raise httpx.ConnectError("目标地址不是公网地址")
+            raise pinned_connect_error(
+                "目标地址不是公网地址", "public_ip_validation"
+            )
         return host
     try:
         infos = await asyncio.to_thread(
@@ -85,7 +102,9 @@ async def _resolve_public(host: str, port: int) -> str:
             socket.SOCK_STREAM,
         )
     except OSError as exc:
-        raise httpx.ConnectError("目标域名解析失败") from exc
+        raise pinned_connect_error(
+            "目标域名解析失败", "dns_resolution"
+        ) from exc
     addresses: list[str] = []
     for info in infos:
         address = str(info[4][0])
@@ -97,4 +116,6 @@ async def _resolve_public(host: str, port: int) -> str:
     for address in addresses:
         if is_public_ip(address):
             return address
-    raise httpx.ConnectError("目标域名没有公网地址")
+    raise pinned_connect_error(
+        "目标域名没有公网地址", "public_ip_validation"
+    )

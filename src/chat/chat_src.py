@@ -9,6 +9,7 @@ from src.agent.models import AgentRequest, AgentState
 from src.agent.service import AgentService
 from src.chat.chat_aux import ChatHistoryTemplate, chat_prompt_callback
 from src.config import AppConfig, ChatSettings, get_config, read_text
+from src.core.diagnostics import exception_chain_types
 from src.discord_output import smart_split_message
 from src.llm import LLMService, MediaService, Message, Role, TextPart
 from src.scheduler.models import HistoryRequest
@@ -273,6 +274,8 @@ class LLM_Chat(commands.Cog):
                         else ()
                     ),
                     stream=cfg.llm.stream,
+                    # 聊天上下文中的图片是可选媒体；单张失败不应中断整轮回复。
+                    optional_images=True,
                     tool_definitions=visible,
                 )
                 started = time.time()
@@ -302,7 +305,16 @@ class LLM_Chat(commands.Cog):
                     latency,
                 )
         except Exception as exc:
-            self.log.error("Chat processing error: %s", exc, exc_info=True)
+            self.log.error(
+                "Chat 处理失败 type=%s chain=%s",
+                type(exc).__name__,
+                exception_chain_types(exc),
+                extra={
+                    "event": "chat_processing_failed",
+                    "exception_type": type(exc).__name__,
+                    "exception_chain": exception_chain_types(exc),
+                },
+            )
             try:
                 await message.add_reaction("❌")
             except Exception:

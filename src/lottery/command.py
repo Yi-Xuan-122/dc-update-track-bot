@@ -137,6 +137,26 @@ async def send_query_embeds(
         await interaction.followup.send(embeds=group, ephemeral=True)
 
 
+async def _safe_followup(
+    interaction: Any, *, event: str, **kwargs: Any
+) -> None:
+    """业务完成后发送结果；失败只记录，不重复执行已提交的操作。"""
+
+    try:
+        await interaction.followup.send(**kwargs)
+    except Exception as exc:
+        log.warning(
+            "Lottery 指令最终响应失败 event=%s type=%s",
+            event,
+            type(exc).__name__,
+            extra={
+                "event": "lottery_interaction_response_failed",
+                "stage": event,
+                "exception_type": type(exc).__name__,
+            },
+        )
+
+
 def _build_query_base_embed(
     service: LotteryService,
     query: Any,
@@ -314,7 +334,9 @@ async def create_lottery(
         await interaction.followup.send("❌ 创建抽奖失败，请稍后再试。", ephemeral=True)
         return
     embed = build_preview_embed(event, interaction.user.id)
-    await interaction.followup.send(
+    await _safe_followup(
+        interaction,
+        event="lottery_create_done",
         embed=embed,
         view=LotteryPreviewView(event.lottery_id),
         ephemeral=True,
@@ -363,9 +385,13 @@ async def publish_lottery(
     suffix = (
         "（已新增一个参与入口，原配置与开奖时间不变）" if result.duplicate else ""
     )
-    await interaction.followup.send(
-        f"✅ 已发布抽奖参与入口。当前开奖时间："
-        f"{_format_time(result.draw_time)} {suffix}",
+    await _safe_followup(
+        interaction,
+        event="lottery_publish_done",
+        content=(
+            f"✅ 已发布抽奖参与入口。当前开奖时间："
+            f"{_format_time(result.draw_time)} {suffix}"
+        ),
         ephemeral=True,
     )
 
@@ -543,8 +569,10 @@ async def recover_lottery(
         )
         await interaction.followup.send("❌ 恢复失败，请稍后再试。", ephemeral=True)
         return
-    await interaction.followup.send(
-        f"✅ 抽奖 {lottery_id_int} 已恢复到 {recovered.value} 阶段。",
+    await _safe_followup(
+        interaction,
+        event="lottery_recover_done",
+        content=f"✅ 抽奖 {lottery_id_int} 已恢复到 {recovered.value} 阶段。",
         ephemeral=True,
     )
 

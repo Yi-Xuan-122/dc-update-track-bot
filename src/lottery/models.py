@@ -20,6 +20,11 @@ from src.config import UTC_PLUS_8
 class LotteryConfigError(ValueError):
     """抽奖配置或业务前置条件不合法。"""
 
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+        self.reason = reason
+
 
 class LotteryLifecycle(str, Enum):
     PREVIEW = "preview"

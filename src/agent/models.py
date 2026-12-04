@@ -115,6 +115,9 @@ class AgentRequest:
     max_calls: int = 64
     stop_sequences: tuple[str, ...] = ()
     stream: bool = False
+    # Chat 上下文中的图片属于可选媒体：单张加载失败时用文本占位并继续。
+    # 其他业务保持 False，继续把图片视为请求成立的必要条件。
+    optional_images: bool = False
     # Chat 在生成 Custom Tool 提示词时确定的可见集合；None 表示由 Agent
     # 自行从当前注册表解析。传入空元组表示明确不暴露任何工具。
     tool_definitions: tuple[ToolDefinition, ...] | None = None
