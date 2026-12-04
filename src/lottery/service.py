@@ -15,7 +15,6 @@ import json
 import logging
 import random
 import re
-import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -655,6 +654,7 @@ class LotteryService:
             raise
         last_error: Exception | None = None
         attempt = 0
+        succeeded = False
         try:
             for attempt in range(1, 4):
                 result = None
@@ -684,7 +684,12 @@ class LotteryService:
                         raise LotteryConfigError(
                             "LLM 返回的不是 JSON 对象。", reason="not_object"
                         )
-                    return normalize_quiz_payload(data)
+                    payload = normalize_quiz_payload(data)
+                    succeeded = True
+                    return payload
+                except (asyncio.CancelledError, MemoryError):
+                    # 取消与内存不足不是普通生成失败，不得进入重试与包装。
+                    raise
                 except Exception as exc:
                     last_error = exc
                     _log_quiz_failure(
@@ -703,12 +708,9 @@ class LotteryService:
                         ) from exc
             raise LotteryConfigError("生成题目失败，请稍后重试。") from last_error
         finally:
-            original_error = sys.exc_info()[0] is not None
             try:
                 await llm.close()
-            except asyncio.CancelledError:
-                raise
-            except MemoryError:
+            except (asyncio.CancelledError, MemoryError):
                 raise
             except Exception as exc:
                 _log_quiz_failure(
@@ -718,8 +720,8 @@ class LotteryService:
                     started=started,
                     llm=llm,
                 )
-                # 原始业务异常优先；清理失败只做诊断，不覆盖故障原因。
-                if not original_error:
+                # 生成已成功时，清理失败必须明确报错；业务失败优先。
+                if succeeded:
                     raise
 
 

@@ -235,6 +235,9 @@ class LLM_Chat(commands.Cog):
                 processor = ChatHistoryTemplate(
                     bot_user=self.bot.user,
                     admin_ids=set(cfg.bot.admin_ids),
+                    # 触发消息 ID 用于区分当前输入与历史上下文、
+                    # 系统生成的描述和媒体失败占位。
+                    trigger_message_id=message.id,
                 )
                 messages = await processor.parse_messages(
                     history, chat_prompt_callback
@@ -276,6 +279,9 @@ class LLM_Chat(commands.Cog):
                     stream=cfg.llm.stream,
                     # 聊天上下文中的图片是可选媒体；单张失败不应中断整轮回复。
                     optional_images=True,
+                    # 当前触发消息的真实业务输入位置；历史文字、
+                    # 时间、成员列表与失败占位都不参与该判断。
+                    input_source=processor.input_source,
                     tool_definitions=visible,
                 )
                 started = time.time()

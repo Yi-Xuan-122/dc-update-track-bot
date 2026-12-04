@@ -16,6 +16,7 @@ from src.agent.models import (
     AgentRequest,
     AgentResult,
     AgentState,
+    InputSource,
 )
 from src.config import AgentSettings
 from src.core.diagnostics import (
@@ -231,6 +232,7 @@ class AgentService:
                         image_limit,
                         optional=request.optional_images,
                         agent_id=agent_id,
+                        input_source=request.input_source,
                     )
                 )
         except TimeoutError:
@@ -304,6 +306,13 @@ class AgentService:
             )
         if request.optional_images and not effective_input:
             # 图片全部失败时只剩占位文本，不得把占位符当作业务输入。
+            source = request.input_source
+            if source is None:
+                reason = "media_failure_only"
+            elif not source.has_business_text:
+                reason = "no_business_text"
+            else:
+                reason = "source_text_unavailable"
             log.warning(
                 "Agent 当前请求没有有效业务输入 agent=%s",
                 agent_id,
@@ -311,7 +320,7 @@ class AgentService:
                     "event": "agent_empty_input",
                     "agent_id": agent_id,
                     "stage": "initial_input",
-                    "reason": "media_failure_only",
+                    "reason": reason,
                 },
             )
             return self._result(
@@ -680,12 +689,16 @@ class AgentService:
         *,
         optional: bool = False,
         agent_id: str = "",
+        input_source: InputSource | None = None,
     ) -> tuple[tuple[Message, ...], int, bool]:
         """解析初始上下文中的 URL 图片，并返回实际字节数。
 
         ``optional=True`` 表示这些图片只是聊天上下文的一部分：可预期的
         Media 失败替换为同位置的文本占位，其他内容继续处理。整体超时、
         取消、MemoryError 与非预期内部异常仍然向上传播。
+
+        ``input_source`` 非空时按触发消息来源判断当前输入是否有效，
+        历史上下文与系统生成的描述不参与该判断；为空时保持既有语义。
         """
 
         media = getattr(self.llm, "media", None)
@@ -827,11 +840,15 @@ class AgentService:
                     native=message.native,
                 )
             )
-            if index == last_user_index:
+            if input_source is None and index == last_user_index:
                 # 原始文字不因图片失败而消失；成功图片按 ImagePart 计数。
                 effective_user_input = original_text_flags[index] or any(
                     isinstance(part, ImagePart) for part in parts
                 )
+        if input_source is not None:
+            # 结构化来源优先：只统计触发消息自身的真实文本与成功图片，
+            # 历史上下文与系统生成的描述不参与判断。
+            effective_user_input = _source_is_effective(input_source, resolved)
         if budget_skipped:
             log.warning(
                 "Agent 初始图片预算不足，已跳过 agent=%s count=%s used=%s limit=%s",
@@ -1118,6 +1135,17 @@ def _retry_delay(error: LLMError, used: int) -> float:
 
 def _image_bytes(record: ToolResultRecord) -> int:
     return sum(len(image.data or b"") for image in record.images)
+
+
+def _source_is_effective(
+    source: InputSource, messages: list[Message]
+) -> bool:
+    """按触发消息来源判断当前输入是否仍然有效。"""
+
+    index = source.message_index
+    if index < 0 or index >= len(messages):
+        return False
+    return source.is_effective(messages[index].parts)
 
 
 def _advance(current: AgentState, target: AgentState) -> AgentState:

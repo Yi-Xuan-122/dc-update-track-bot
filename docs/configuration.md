@@ -26,10 +26,14 @@
 MCP 启用时校验 `mcp.json`。
 
 启用任一 LLM 功能（Chat、Summary、Lottery）时，还会执行 Provider 静态
-预检：校验 `MODEL`、端点 URL、`ADDITIONAL_HEADER` 与 `BODY_ARGUMENT`
-格式、Header 大小写归一化后的重复、受保护 Header/Body 冲突，以及
-`LLM_API_KEY` 与认证 Header 的一致性。预检不发起网络请求，规则直接复用
-各 Provider 的类属性与认证头静态方法。
+预检：校验 `MODEL`（含尾部 `#` 归一化后）、端点 URL（scheme、主机、
+显式端口范围、控制字符、`{model}` 替换与 `BASE_URL` 拼接结果）、
+`ADDITIONAL_HEADER` 与 `BODY_ARGUMENT` 格式、Header 大小写归一化后的
+重复、Header 值的控制字符与编码、受保护 Header/Body 冲突，以及
+`LLM_API_KEY` 与认证 Header 的一致性。流式与非流式请求都会实际发生，
+两种模式下均不得出现固定 Header 冲突。预检不发起网络请求，也不限制
+localhost、私有网络、IPv6 或 Docker 内部服务地址；规则直接复用各
+Provider 的类属性、认证头静态方法与运行时 Header 合并逻辑。
 
 ## 2. 加载顺序与优先级
 
@@ -189,8 +193,9 @@ system 消息。它们会整段进入模型上下文，因此不能写入 `#` �
 - gemini：`generationConfig` 受保护，不能通过本项设置温度或采样参数。
 
 `ADDITIONAL_HEADER` 不能覆盖 `content-type`、`accept`、`authorization`、
-`x-api-key`、`x-goog-api-key`、`anthropic-version` 等认证头。示例默认
-留空，避免与 `LLM_API_KEY` 自动生成的头冲突。
+`x-api-key`、`x-goog-api-key`、`anthropic-version` 等认证头。`accept`
+在流式与非流式请求中的固定值不同，因此自定义值无法同时匹配两种模式，
+预检会拒绝这类配置。示例默认留空，避免与 `LLM_API_KEY` 自动生成的头冲突。
 
 ## 7. 从示例复制为实际运行配置
 

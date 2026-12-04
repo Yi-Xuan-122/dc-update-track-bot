@@ -71,7 +71,7 @@ _DIAGNOSTIC_FIELDS: dict[str, tuple[str, int | None]] = {
     "used_bytes": ("int", None),
     "skipped_count": ("int", None),
     "rejected_count": ("int", None),
-    "budget_skipped": ("bool", None),
+    "budget_skipped": ("int", None),
     "finish_reason": ("text", 64),
     "response_text_length": ("int", None),
     "json_line": ("int", None),

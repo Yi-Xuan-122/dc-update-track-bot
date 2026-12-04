@@ -395,3 +395,44 @@ async def test_lottery_cancel_still_closes_service() -> None:
     assert llm.closed == 1
 
     assert llm.closed == 1
+
+@pytest.mark.asyncio
+async def test_lottery_memory_error_stops_retry_and_propagates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    llm = FakeLLM(exc=MemoryError("allocation failed"))
+    service = make_service(llm)
+
+    with caplog.at_level(logging.INFO, logger="src.lottery.service"):
+        with pytest.raises(MemoryError):
+            await service.generate_quiz_question()
+
+    # 内存不足不得被当作普通生成失败：不重试、不包装、仍需关闭服务。
+    assert len(llm.requests) == 1
+    assert llm.closed == 1
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None)
+        == "lottery_quiz_generation_failed"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_lottery_close_memory_error_is_propagated() -> None:
+    payload = {
+        "question": "q",
+        "options": ["A", "B", "C", "D"],
+        "answer": "A",
+    }
+    llm = FakeLLM(
+        result=make_response(json.dumps(payload)),
+        close_exc=MemoryError("close failed"),
+    )
+    service = make_service(llm)
+
+    with pytest.raises(MemoryError):
+        await service.generate_quiz_question()
+
+    assert llm.closed == 1
+

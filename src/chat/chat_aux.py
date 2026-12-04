@@ -4,6 +4,7 @@ import logging
 import discord
 import random
 from dataclasses import replace
+from src.agent.models import InputSource
 from src.config import get_config
 from src.core.timeutil import convert_to_local_timezone as _convert_time
 from src.llm.types import ContentPart, ImagePart, Message, Role, TextPart
@@ -39,14 +40,25 @@ async def chat_prompt_callback(
     return messages
 
 class ChatHistoryTemplate:
-    def __init__(self, bot_user: discord.User, admin_ids: Optional[Set[int]] = None):
+    def __init__(
+        self,
+        bot_user: discord.User,
+        admin_ids: Optional[Set[int]] = None,
+        trigger_message_id: Optional[int] = None,
+    ):
         """
         初始化聊天记录处理器。
         Seed 在此处生成，确保整个会话（无论分多少页）使用同一个随机种子。
+
+        ``trigger_message_id`` 是本次触发回复的消息 ID。提供后，处理器会
+        记录该消息自身贡献的文本与图片部分，供 Agent 区分真实业务输入与
+        历史上下文、系统生成的描述和媒体失败占位。
         """
         self.bot_user = bot_user
         self.admin_ids = admin_ids or set()
+        self.trigger_message_id = trigger_message_id
         self.image_view = get_config().chat.image_view
+        self._input_source: Optional[InputSource] = None
         
         # --- 状态持久化 ---
         self.seed: int = random.randint(100000, 999999)
@@ -63,6 +75,12 @@ class ChatHistoryTemplate:
         
         # --- 时间控制 ---
         self.last_timestamp: Optional[datetime.datetime] = None
+
+    @property
+    def input_source(self) -> Optional[InputSource]:
+        """触发消息的结构化输入来源；未指定触发消息时保持 None。"""
+
+        return self._input_source
 
     def _get_identity_tag(self, author: discord.User | discord.Member) -> str:
         """生成用户身份标签，同时保证同一用户在不同批次中昵称一致"""
@@ -234,6 +252,77 @@ class ChatHistoryTemplate:
 
         return text_lines, image_urls, image_counter
 
+    @classmethod
+    def _embeds_have_text(cls, embeds: Iterable[Any] | None) -> bool:
+        """判断 Embed 是否包含真实正文。"""
+
+        for embed in embeds or ():
+            for value in (
+                getattr(embed, "title", None),
+                getattr(embed, "description", None),
+            ):
+                if cls._sanitize_text(value).strip():
+                    return True
+            for field in getattr(embed, "fields", None) or ():
+                if cls._sanitize_text(getattr(field, "name", "")).strip():
+                    return True
+                if cls._sanitize_text(getattr(field, "value", "")).strip():
+                    return True
+        return False
+
+    @classmethod
+    def _has_business_text(
+        cls,
+        message: Any,
+        raw_content: str,
+        snapshots: Iterable[Any] | None,
+    ) -> bool:
+        """判断消息自身是否包含真实业务文本。
+
+        只统计用户正文、转发正文与 Embed 正文。附件名称、图片编号、
+        时间、楼层与身份标签等由系统生成的描述不计入。
+        """
+
+        if raw_content.strip():
+            return True
+        if cls._embeds_have_text(getattr(message, "embeds", None)):
+            return True
+        for snapshot in snapshots or ():
+            source_message = getattr(snapshot, "message", snapshot)
+            forwarded = cls._sanitize_text(
+                getattr(source_message, "content", None)
+                or getattr(snapshot, "content", None)
+            )
+            if forwarded.strip():
+                return True
+            if cls._embeds_have_text(
+                getattr(source_message, "embeds", None)
+                or getattr(snapshot, "embeds", None)
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _user_message_state(prompt: Any) -> tuple[int, int]:
+        """返回最后一条消息的下标与部分数量；不是消息列表时返回 (-1, 0)。"""
+
+        if not isinstance(prompt, list) or not prompt:
+            return -1, 0
+        parts = getattr(prompt[-1], "parts", None)
+        if parts is None:
+            return -1, 0
+        return len(prompt) - 1, len(parts)
+
+    def _record_missing_trigger_source(self) -> None:
+        """触发消息未进入本次请求时，不得回落为“整条消息都有效”。"""
+
+        if self.trigger_message_id is None or self._input_source is not None:
+            return
+        self._input_source = InputSource(
+            message_index=-1,
+            has_business_text=False,
+        )
+
     def _build_preview(self, msg: discord.Message) -> str:
         clean_text = self._sanitize_text(msg.content).replace("\n", " ")
 
@@ -270,7 +359,9 @@ class ChatHistoryTemplate:
         核心处理函数。
         :param messages: 本次获取的消息列表 (Discord API 默认返回顺序：Newest -> Oldest)
         """
+        self._input_source = None
         if not messages:
+            self._record_missing_trigger_source()
             return main_prompt
 
         # 记录本批次中最久远的消息ID
@@ -338,9 +429,21 @@ class ChatHistoryTemplate:
 
             # --- 消息正文与附件 ---
             human_text = self._sanitize_text(items.content)
+            raw_content = human_text
             img_urls: List[str] = []
             image_counter = 0
             supplemental_lines: List[str] = []
+
+            snapshots = getattr(items, "snapshots", None)
+            is_trigger = (
+                self.trigger_message_id is not None
+                and getattr(items, "id", None) == self.trigger_message_id
+            )
+            trigger_has_text = (
+                self._has_business_text(items, raw_content, snapshots)
+                if is_trigger
+                else False
+            )
 
             attachment_lines, attachment_urls, image_counter = self._collect_attachment_context(
                 attachments=items.attachments,
@@ -383,8 +486,32 @@ class ChatHistoryTemplate:
             if start_str and i == 0 and is_first_batch:
                 final_str = start_str + final_str
 
-            # 透传回调
+            # 透传回调；同时记录触发消息自身贡献的部分位置，
+            # 供 Agent 区分真实输入与历史上下文、系统生成的描述。
+            before_message_index, before_parts = self._user_message_state(main_prompt)
             main_prompt = await post_processing_callback(final_str, img_urls, main_prompt)
+            if is_trigger:
+                message_index, part_count = self._user_message_state(main_prompt)
+                if message_index == before_message_index and part_count >= before_parts:
+                    text_index = before_parts
+                else:
+                    text_index = 0
+                image_start = text_index + 1
+                image_indexes = tuple(
+                    index
+                    for index in range(image_start, image_start + len(img_urls))
+                    if index < part_count
+                )
+                self._input_source = InputSource(
+                    message_index=message_index,
+                    has_business_text=trigger_has_text,
+                    text_part_indexes=(
+                        (text_index,) if text_index < part_count else ()
+                    ),
+                    image_part_indexes=image_indexes,
+                )
+
+        self._record_missing_trigger_source()
 
         # 更新全局计数
         self.total_processed_count += batch_size

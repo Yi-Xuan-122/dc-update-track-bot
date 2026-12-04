@@ -804,10 +804,8 @@ class UpdatesPaginatorView(ui.View):
             async with self.bot.db_pool.acquire() as conn, conn.cursor() as cursor:
                 if self.current_view_state == 'threads':
                     await cursor.execute("UPDATE thread_subscriptions SET has_new_update = FALSE WHERE user_id = %s", (self.user_id,))
-                    self.thread_updates_count = 0
                 else:
                     await cursor.execute("DELETE FROM follower_thread_notifications WHERE follower_id = %s", (self.user_id,))
-                    self.author_updates_count = 0
                 await conn.commit()
 
         except Exception as err:
@@ -826,11 +824,34 @@ class UpdatesPaginatorView(ui.View):
             )
             return
 
-        # 已读状态已经提交，以下仅刷新展示。
+        # 已读状态已经提交，以下仅刷新展示；同时更新本地计数与视图状态。
+        if self.current_view_state == 'threads':
+            self.thread_updates_count = 0
+        else:
+            self.author_updates_count = 0
         self.current_view_state = 'initial'
         self.current_page = 0
-        embed = await self.create_embed()
-        self.update_view()
+        self.select_menu.values.clear()
+        try:
+            embed = await self.create_embed()
+            self.update_view()
+        except Exception as err:
+            log.warning(
+                "已读状态已提交但面板刷新失败 error=%s",
+                safe_sql_error(err),
+                extra={
+                    "event": "track_mark_all_refresh_failed",
+                    "stage": "mark_all_refresh",
+                    "exception_type": type(err).__name__,
+                },
+            )
+            await _safe_followup(
+                interaction,
+                event="mark_all_refresh_failed",
+                content="✅ 已全部标记为已读，但界面刷新失败，请重新打开面板。",
+                ephemeral=True,
+            )
+            return
         await _safe_edit_original(
             interaction,
             event="mark_all_done",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, AsyncIterator, Mapping
+from typing import Any, AsyncIterator, Iterable, Mapping
 
 from src.config import LLMSettings
 from src.llm.transport import Transport
@@ -29,6 +29,67 @@ _PROTECTED_HEADERS = frozenset(
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}")
 
 
+def normalize_model(value: str) -> str:
+    """按 Provider 既有规则归一化模型名。"""
+
+    model = value.strip()
+    return model[:-1] if model.endswith("#") else model
+
+
+def resolve_endpoint(
+    settings: LLMSettings,
+    default_base_url: str,
+    model: str,
+    path: str,
+) -> str:
+    """按 Provider 既有规则展开实际请求地址。
+
+    预检与运行时共用同一份拼接逻辑，避免两套规则产生偏差。
+    """
+
+    endpoint = settings.endpoint.strip()
+    if endpoint:
+        return endpoint.replace("{model}", model)
+    base = (settings.base_url.strip() or default_base_url).rstrip("/")
+    if base.endswith("#"):
+        return base[:-1].replace("{model}", model)
+    if base.endswith("/v1") and path.startswith("/v1/"):
+        path = path[3:]
+    if base.endswith("/v1beta") and path.startswith("/v1beta/"):
+        path = path[len("/v1beta") :]
+    return f"{base}{path}".replace("{model}", model)
+
+
+def merge_headers(
+    stream: bool,
+    auth_headers: Mapping[str, str],
+    extra: Iterable[tuple[str, str]],
+) -> dict[str, str]:
+    """生成最终请求头。预检与运行时共用同一份合并规则。"""
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream" if stream else "application/json",
+    }
+    headers.update(auth_headers)
+    for key, value in extra:
+        lower = key.lower()
+        if lower in _PROTECTED_HEADERS:
+            for existing in list(headers):
+                if existing.lower() != lower:
+                    continue
+                if headers[existing] != value:
+                    raise LLMConfigError(
+                        f"附加请求头不能覆盖 {key}",
+                        stage="request_build",
+                        reason="protected_header_conflict",
+                        field=key,
+                    )
+                headers.pop(existing)
+        headers[key] = value
+    return headers
+
+
 class BaseProvider:
     format_name = ""
     default_base_url = ""
@@ -39,10 +100,9 @@ class BaseProvider:
     def __init__(self, settings: LLMSettings, transport: Transport) -> None:
         self.settings = settings
         self.transport = transport
-        model = settings.model.strip()
-        if not model:
+        self.model = normalize_model(settings.model)
+        if not self.model:
             raise LLMConfigError("MODEL 不能为空")
-        self.model = model[:-1] if model.endswith("#") else model
         self.base_headers = parse_scalar_mapping(settings.additional_header)
         self.base_body = parse_scalar_mapping(settings.body_argument)
 
@@ -60,43 +120,17 @@ class BaseProvider:
         raise NotImplementedError
 
     def _endpoint(self, path: str) -> str:
-        endpoint = self.settings.endpoint.strip()
-        if endpoint:
-            return endpoint.replace("{model}", self.model)
-        base = (self.settings.base_url.strip() or self.default_base_url).rstrip("/")
-        if base.endswith("#"):
-            return base[:-1].replace("{model}", self.model)
-        if base.endswith("/v1") and path.startswith("/v1/"):
-            path = path[3:]
-        if base.endswith("/v1beta") and path.startswith("/v1beta/"):
-            path = path[len("/v1beta") :]
-        return f"{base}{path}".replace("{model}", self.model)
+        return resolve_endpoint(
+            self.settings, self.default_base_url, self.model, path
+        )
 
     def _auth_headers(self) -> dict[str, str]:
         return self.static_auth_headers(self.settings)
 
     def _headers(self, request: LLMRequest, stream: bool) -> dict[str, str]:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream" if stream else "application/json",
-        }
-        headers.update(self._auth_headers())
-        for key, value in self._merge_headers(request):
-            lower = key.lower()
-            if lower in _PROTECTED_HEADERS:
-                for existing in list(headers):
-                    if existing.lower() != lower:
-                        continue
-                    if headers[existing] != value:
-                        raise LLMConfigError(
-                            f"附加请求头不能覆盖 {key}",
-                            stage="request_build",
-                            reason="protected_header_conflict",
-                            field=key,
-                        )
-                    headers.pop(existing)
-            headers[key] = value
-        return headers
+        return merge_headers(
+            stream, self._auth_headers(), self._merge_headers(request)
+        )
 
     def _merge_headers(self, request: LLMRequest) -> list[tuple[str, str]]:
         merged = dict(self.base_headers)
