@@ -10,6 +10,7 @@ from src.agent.service import AgentService
 from src.chat.chat_aux import ChatHistoryTemplate, chat_prompt_callback
 from src.config import AppConfig, ChatSettings, get_config, read_text
 from src.core.diagnostics import exception_chain_types
+from src.core.thinking import extract_reply_body
 from src.discord_output import smart_split_message
 from src.llm import LLMService, MediaService, Message, Role, TextPart
 from src.scheduler.models import HistoryRequest
@@ -57,6 +58,20 @@ def _merge_trigger_message(
     merged.append(trigger_message)
     merged.sort(key=lambda item: item.id, reverse=True)
     return merged[:limit]
+
+
+def compose_display_text(text: str, mode: str) -> str:
+    """把模型输出转换为对外显示的正文。
+
+    Custom 模式先按 ``<||reply_end||>`` 截断控制字符之后的续写内容，
+    再按思考结束标记取正文。两项处理都只作用于展示文本，不修改
+    Agent 内部上下文。
+    """
+
+    raw = text
+    if mode == "custom" and "<||reply_end||>" in raw:
+        raw = raw.split("<||reply_end||>")[0]
+    return extract_reply_body(raw)
 
 
 class LLM_Chat(commands.Cog):
@@ -301,13 +316,7 @@ class LLM_Chat(commands.Cog):
                             )
                         await message.reply(reply, mention_author=False)
                         return
-                raw_reply = result.text
-                if mode == "custom" and "<||reply_end||>" in raw_reply:
-                    raw_reply = raw_reply.split("<||reply_end||>")[0]
-                if "</think>" in raw_reply:
-                    display = raw_reply.rsplit("</think>", 1)[1].strip()
-                else:
-                    display = raw_reply.strip()
+                display = compose_display_text(result.text, mode)
                 if not display:
                     display = "*(Thinking... or Empty Response)*"
                 await self._send_reply(
