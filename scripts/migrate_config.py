@@ -383,9 +383,9 @@ def run(args):
         report = ['# Migration report', '', 'Values intentionally omitted.', '',
                   'Validation: ' + ('partial (private prompt files not migrated)' if args.env_only else 'offline config loader passed'),
                   '', 'Conversions:', *['- ' + x for x in notes], '', 'Defaulted keys:', *['- ' + x for x in sorted(defaulted)], '',
-                  'Review: current production Compose shares .env between app and db; this tool does not change Compose or database data.',
+                  'Review: production app reads .env; the database container only receives MySQL initialization values. This tool does not change Compose or database data.',
                   'Review: old file logging is replaced by the new configured default unless explicitly set; Docker log retention requires deployment configuration.',
-                  'Review: dev Compose may reuse MYSQL_PORT for host publication; preserve the old host port separately if needed.',
+                  'Review: dev Compose publishes MySQL with MYSQL_HOST_PORT; MYSQL_PORT remains the application target port.',
                   'No real service validation was performed.']
         write_private(stage / 'migration-report.md', '\n'.join(report) + '\n')
         if output.exists():

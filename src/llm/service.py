@@ -14,7 +14,7 @@ from src.core.diagnostics import (
     was_logged,
 )
 from src.llm.media import MediaService, validate_image_bytes
-from src.llm.providers import create_provider
+from src.llm.providers import create_provider, validate_provider_settings
 from src.llm.transport import Transport, TransportConfig
 from src.llm.types import (
     FinishReason,
@@ -47,6 +47,9 @@ class LLMService:
         transport_config: TransportConfig | None = None,
         owns_media: bool = True,
     ) -> None:
+        # 先完成无网络副作用的静态预检；失败时尚未创建 Transport，
+        # 避免构造异常路径遗留长期 HTTP 客户端。
+        validate_provider_settings(settings)
         self.settings = settings
         self.transport = transport or Transport(transport_config)
         self.media = media

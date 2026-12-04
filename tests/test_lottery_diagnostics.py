@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from types import SimpleNamespace
@@ -254,6 +255,7 @@ async def test_lottery_normal_generation_and_request_isolation() -> None:
     assert request.stop_sequences == ()
     assert request.extra_body == {}
     assert request.extra_headers == {}
+    assert llm.closed == 1
 
 
 @pytest.mark.asyncio
@@ -371,4 +373,25 @@ async def test_lottery_payload_error_keeps_generation_retries(
 
     # 模型输出结构不符合格式时，重新生成仍是合理行为。
     assert len(llm.requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_lottery_cancel_still_closes_service() -> None:
+    class BlockingLLM(FakeLLM):
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            self.requests.append(request)
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    llm = BlockingLLM()
+    service = make_service(llm)
+    task = asyncio.create_task(service.generate_quiz_question())
+    await asyncio.sleep(0.01)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert llm.closed == 1
+
     assert llm.closed == 1

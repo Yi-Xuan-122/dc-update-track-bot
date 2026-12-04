@@ -267,3 +267,19 @@ def test_mysql_host_port_is_separate_from_app_port() -> None:
     config = make(MYSQL_PORT="3307", MYSQL_HOST_PORT="3308")
 
     assert config.database.port == 3307
+
+
+
+def test_provider_preflight_rejects_invalid_endpoint() -> None:
+    with pytest.raises(ConfigError, match="BASE_URL"):
+        load_required(required_env(BASE_URL="api.example.com"))
+
+
+def test_provider_preflight_rejects_invalid_body_mapping_line() -> None:
+    with pytest.raises(ConfigError, match="附加配置行"):
+        load_required(required_env(BODY_ARGUMENT="stream: false"))
+
+
+def test_provider_preflight_rejects_invalid_header_mapping_line() -> None:
+    with pytest.raises(ConfigError, match="附加配置行"):
+        load_required(required_env(ADDITIONAL_HEADER="X-Test: a"))

@@ -385,6 +385,7 @@ class AgentService:
                         "agent_id": agent_id,
                         "stage": stage,
                         "reason": reason,
+                        "field": getattr(exc, "field", None),
                         "error_code": exc.category,
                         "http_status": exc.status,
                         "retryable": exc.retryable,

@@ -445,15 +445,27 @@ class ManagementPaginatorView(ui.View):
             )
             return
 
-        # 删除已经提交，以下仅刷新展示。
+        # 删除已经提交，以下仅刷新展示；刷新失败不得改写业务结果。
         self.total_item_count -= len(ids_to_process)
         self.total_pages = max(0, (self.total_item_count - 1) // self.bot.UPDATES_PER_PAGE)
         if self.current_page > self.total_pages:
             self.current_page = self.total_pages
         self.select_menu.values.clear()
-        await self._fetch_page_data()
-        self.update_view()
-        embed = self.create_embed()
+        try:
+            await self._fetch_page_data()
+            self.update_view()
+            embed = self.create_embed()
+        except Exception as err:
+            log.warning(
+                "订阅删除已提交但面板刷新失败 error=%s", safe_sql_error(err)
+            )
+            await _safe_followup(
+                interaction,
+                event="subscription_delete_refresh_failed",
+                content="✅ 删除已提交，但界面刷新失败，请稍后重新打开面板。",
+                ephemeral=True,
+            )
+            return
         await _safe_edit_original(
             interaction,
             event="subscription_delete_done",
