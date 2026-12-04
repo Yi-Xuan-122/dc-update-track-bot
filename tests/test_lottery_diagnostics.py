@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from src.lottery.models import LotteryConfigError
 from src.lottery.service import (
     QUIZ_GENERATION_SYSTEM_PROMPT,
     QUIZ_GENERATION_USER_PROMPT,
@@ -306,5 +307,68 @@ async def test_lottery_request_build_error_reports_request_build(
     record = failure_record(caplog)
     assert record.stage == "request_build"
     assert record.error_code == "config"
-    assert record.attempt == 3
+    # 确定性配置错误立即停止，不进行无意义重试。
+    assert record.attempt == 1
+
+@pytest.mark.asyncio
+async def test_lottery_request_build_failure_closes_service(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = FakeLLM(result=make_response("{}"))
+    service = make_service(llm)
+
+    def fail_build() -> LLMRequest:
+        raise RuntimeError(f"build {SECRET}")
+
+    monkeypatch.setattr(
+        "src.lottery.service.build_quiz_generation_request", fail_build
+    )
+    with caplog.at_level(logging.INFO, logger="src.lottery.service"):
+        with pytest.raises(RuntimeError):
+            await service.generate_quiz_question()
+
+    assert llm.closed == 1
+    record = failure_record(caplog)
+    assert record.stage == "request_build"
     assert_no_secret(caplog, record)
+
+
+@pytest.mark.asyncio
+async def test_lottery_close_failure_keeps_original_business_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    llm = FakeLLM(
+        exc=RuntimeError(f"business {SECRET}"),
+        close_exc=RuntimeError(f"close {SECRET}"),
+    )
+    service = make_service(llm)
+
+    with caplog.at_level(logging.INFO, logger="src.lottery.service"):
+        with pytest.raises(LotteryConfigError) as info:
+            await service.generate_quiz_question()
+
+    assert isinstance(info.value.__cause__, RuntimeError)
+    assert "business" in str(info.value.__cause__)
+    assert llm.closed == 1
+    close_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "stage", None) == "service_close"
+    ]
+    assert close_records
+    assert all(SECRET not in str(record.__dict__) for record in close_records)
+
+
+@pytest.mark.asyncio
+async def test_lottery_payload_error_keeps_generation_retries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    payload = {"question": "", "options": ["A", "B", "C", "D"], "answer": "A"}
+    llm = FakeLLM(result=make_response(json.dumps(payload)))
+
+    await run_failure(caplog, llm)
+
+    # 模型输出结构不符合格式时，重新生成仍是合理行为。
+    assert len(llm.requests) == 3
+    assert llm.closed == 1

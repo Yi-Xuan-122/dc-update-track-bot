@@ -11,6 +11,14 @@ import re
 _MAX_TEXT_LENGTH = 16 * 1024
 
 _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Bearer 凭据必须整体替换；只替换 Bearer 会残留后续 token。
+    (
+        re.compile(
+            r"(?i)\b(authorization|api[-_]?key|access[-_]?token|refresh[-_]?token|"
+            r"password|secret|token)\b(\s*[:=]\s*)bearer\s+[^\s,;\"']+"
+        ),
+        r"\1\2***",
+    ),
     (
         re.compile(
             r"(?i)\b(authorization|api[-_]?key|access[-_]?token|refresh[-_]?token|"

@@ -284,7 +284,10 @@ def run(args):
     sys.path.insert(0, str(repo))
     from src.config import _KNOWN_KEYS, load_config
     from src.llm.types import parse_scalar_mapping
-    expected = set(_KNOWN_KEYS) - ALIASES - {'MYSQL_ROOT_PASSWORD'}
+    # MYSQL_ROOT_PASSWORD 与 MYSQL_HOST_PORT 属于 Compose 部署配置，
+    # 不写入应用迁移输出。
+    compose_only = {'MYSQL_ROOT_PASSWORD', 'MYSQL_HOST_PORT'}
+    expected = set(_KNOWN_KEYS) - ALIASES - compose_only
     if expected != set(KEY_MAP):
         if {'CHAT_CUSTOM_1_FILE', 'CHAT_CUSTOM_2_FILE'} & expected:
             raise MigrationError('target repository still uses CHAT_CUSTOM_1_FILE / CHAT_CUSTOM_2_FILE; apply prefix-prompt rename first')

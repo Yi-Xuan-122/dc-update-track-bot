@@ -8,8 +8,8 @@ services:
     # 日志 Handler 可能阻塞在无法中断的 OS I/O 上；应用层已经
     # 完成有界关闭，最终由容器停止期限强制结束进程。
     stop_grace_period: 30s
-    env_file:
-      - .env
+    # 开发容器通过挂载的 /workspace/.env 读取应用配置。
+    # 不再使用 env_file 注入同一份文件，避免出现两个配置来源。
     volumes:
       - .:/workspace
     depends_on:
@@ -22,22 +22,25 @@ services:
     image: mysql:8.0
     container_name: discord_bot_db
     restart: unless-stopped
-    env_file:
-      - .env
+    # MySQL 只接收初始化所需变量；Discord Token、LLM Key 等应用凭据
+    # 不注入数据库容器。Compose 变量插值仍从项目根目录 .env 读取。
     environment:
-    # 设置MySQL初始化数据卷，名称应该为env文件中定义的MYSQL_DATABASE
       - MYSQL_DATABASE=${MYSQL_DATABASE}
+      - MYSQL_USER=${MYSQL_USER}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
+    # MYSQL_HOST_PORT 只控制宿主机发布端口；应用始终通过 MYSQL_PORT
+    # 连接容器内的 3306。
     ports:
-      - "${MYSQL_PORT}:3306"
+      - "${MYSQL_HOST_PORT:-3307}:3306"
     volumes:
-      # 使用命名卷来持久化数据库数据
+      # 使用卷来持久化数据库数据
       - db_data:/var/lib/mysql
-
     networks:
       - bot_network
-    command: 
+    command:
       - --default-authentication-plugin=mysql_native_password
-      #默认时区为UTC+8
+      # 默认时区为 UTC+8
       - --default-time-zone=+08:00
 
 # 定义一个网络，让两个容器可以互相通信

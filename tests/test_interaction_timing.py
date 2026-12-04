@@ -318,3 +318,45 @@ async def test_already_responded_interaction_uses_edit_not_first_response(
     assert not any(
         event[0] == "send_message" for event in interaction.response.events
     )
+
+
+
+@pytest.mark.asyncio
+async def test_edit_modal_submits_expected_config_version(monkeypatch) -> None:
+    from src.lottery.models import ParticipationMode, RandomMode
+
+    versions: list[int | None] = []
+
+    class FakeService:
+        async def update_preview(
+            self,
+            lottery_id: int,
+            creator_id: int,
+            config: Any,
+            prize_hosting_enabled: bool,
+            expected_config_version: int | None = None,
+        ) -> None:
+            versions.append(expected_config_version)
+
+    monkeypatch.setattr(lottery_ui, "get_service", lambda client: FakeService())
+    interaction = FakeInteraction()
+    modal = SimpleNamespace(
+        event=SimpleNamespace(
+            lottery_id=5,
+            title=None,
+            participation_mode=ParticipationMode.OPEN,
+            random_mode=RandomMode.PSEUDO,
+            prize_hosting_enabled=False,
+            config_version=7,
+        ),
+        join_days_input=SimpleNamespace(value="0"),
+        winners_input=SimpleNamespace(value="1"),
+        repeat_input=SimpleNamespace(value="否"),
+        roles_input=SimpleNamespace(value=""),
+        draw_time_input=SimpleNamespace(value="10"),
+    )
+
+    await lottery_ui.LotteryEditModal.on_submit(modal, interaction)
+
+    assert versions == [7]
+    assert interaction.response.events[0][0] == "defer"

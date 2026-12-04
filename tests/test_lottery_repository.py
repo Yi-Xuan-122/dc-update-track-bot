@@ -956,3 +956,50 @@ async def test_isolate_stale_entry_publication_keeps_lifecycle() -> None:
         for sql, _ in cursor.executed
     )
 
+
+
+
+async def test_update_preview_rejects_stale_config_version() -> None:
+    row = make_event_row(
+        config_version=2,
+        preview_expires_at=datetime.datetime(2026, 4, 2, 0, 0),
+    )
+    cursor = ScriptedCursor(True, one_results=[row])
+    repository, _database = make_repo(cursor)
+
+    with pytest.raises(LotteryConflict):
+        await repository.update_preview_config(
+            1,
+            30,
+            make_config(),
+            False,
+            now=utc8(12),
+            expected_config_version=1,
+        )
+
+    assert not any(
+        "UPDATE lottery_events" in sql for sql, _ in cursor.executed
+    )
+
+
+async def test_update_preview_accepts_matching_config_version() -> None:
+    row = make_event_row(
+        config_version=2,
+        preview_expires_at=datetime.datetime(2026, 4, 2, 0, 0),
+    )
+    cursor = ScriptedCursor(True, one_results=[row])
+    repository, database = make_repo(cursor)
+
+    await repository.update_preview_config(
+        1,
+        30,
+        make_config(),
+        False,
+        now=utc8(12),
+        expected_config_version=2,
+    )
+
+    assert database.commits == 1
+    assert any(
+        "UPDATE lottery_events" in sql for sql, _ in cursor.executed
+    )

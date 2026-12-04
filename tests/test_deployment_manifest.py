@@ -65,3 +65,39 @@ def test_env_example_keys_are_known() -> None:
         if key not in _KNOWN_KEYS:
             unknown.append(key)
     assert unknown == []
+
+
+
+def test_development_compose_uses_mounted_dotenv() -> None:
+    compose = _read("docker-compose.yml")
+    assert "env_file:" not in compose
+    assert ".:/workspace" in compose
+    assert "${MYSQL_HOST_PORT:-3307}:3306" in compose
+
+
+def test_database_containers_receive_only_mysql_settings() -> None:
+    for relative in ("docker-compose.yml", "docker-compose.prod.yml"):
+        compose = _read(relative)
+        db = compose.split("db:", 1)[1]
+        assert "env_file" not in db
+        assert "DISCORD_TOKEN" not in db
+        assert "LLM_API_KEY" not in db
+        for key in (
+            "MYSQL_DATABASE",
+            "MYSQL_USER",
+            "MYSQL_PASSWORD",
+            "MYSQL_ROOT_PASSWORD",
+        ):
+            assert key in db
+
+
+def test_production_app_keeps_explicit_env_file() -> None:
+    compose = _read("docker-compose.prod.yml")
+    app = compose.split("app:", 1)[1].split("db:", 1)[0]
+    assert "env_file:" in app
+    assert "- .env" in app
+
+
+def test_migration_materials_are_not_shipped() -> None:
+    assert ".migration/" in _read(".gitignore")
+    assert ".migration" in _read(".dockerignore")

@@ -103,8 +103,8 @@ class SubscriptionView(ui.View):
                 async with conn.cursor() as cursor:
                     toggle_sql = """
                 INSERT INTO thread_subscriptions (user_id, thread_id, guild_id, subscribe_release)
-                VALUES (%s, %s, %s, TRUE)
-                ON DUPLICATE KEY UPDATE subscribe_release = NOT subscribe_release, guild_id = VALUES(guild_id);
+                VALUES (%s, %s, %s, TRUE) AS new_row
+                ON DUPLICATE KEY UPDATE subscribe_release = NOT subscribe_release, guild_id = new_row.guild_id;
                 """
                     await cursor.execute(toggle_sql, (user_id, thread_id, guild_id))
                     select_sql = "SELECT subscribe_release FROM thread_subscriptions WHERE user_id = %s AND thread_id = %s"
@@ -167,8 +167,8 @@ class SubscriptionView(ui.View):
                 async with conn.cursor() as cursor:
                     toggle_sql = """
                 INSERT INTO thread_subscriptions (user_id, thread_id, guild_id, subscribe_test)
-                VALUES (%s, %s, %s, TRUE)
-                ON DUPLICATE KEY UPDATE subscribe_test = NOT subscribe_test, guild_id = VALUES(guild_id);  
+                VALUES (%s, %s, %s, TRUE) AS new_row
+                ON DUPLICATE KEY UPDATE subscribe_test = NOT subscribe_test, guild_id = new_row.guild_id;
             """
                     await cursor.execute(toggle_sql, (user_id, thread_id, guild_id))
                     select_sql = "SELECT subscribe_test FROM thread_subscriptions WHERE user_id = %s AND thread_id = %s"

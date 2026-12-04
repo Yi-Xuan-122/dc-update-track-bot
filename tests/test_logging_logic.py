@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import json
 import logging
 from queue import Queue
 
-from src.core.logging import AggregationBuffer, RoutingHandler, build_fingerprint
+from src.core.logging import (
+    AggregationBuffer,
+    JsonFormatter,
+    RoutingHandler,
+    TextFormatter,
+    build_fingerprint,
+)
 from src.core.redaction import redact, safe_url
 
 
@@ -134,4 +141,101 @@ def test_safe_url_removes_userinfo_and_query() -> None:
 
 
 def test_safe_url_rejects_invalid_input() -> None:
+    assert safe_url("not a url") in ("", "***")
+
+
+def diagnostic_record() -> logging.LogRecord:
+    record = logging.LogRecord(
+        "module", logging.WARNING, __file__, 1, "failed", (), None
+    )
+    record.event = "demo_event"
+    record.stage = "request_build"
+    record.reason = "protected_body_field"
+    record.field = "stream"
+    record.http_status = 429
+    record.retryable = True
+    record.elapsed_ms = 12.5
+    record.attempt = 2
+    record.exception_type = "LLMConfigError"
+    record.exception_chain = "LLMConfigError <- ValueError"
+    record.error_summary = "Authorization: Bearer top-secret"
+    record.response_text_length = 10
+    record.json_line = 1
+    record.json_column = 2
+    record.json_position = 3
+    record.private_value = "must-not-print"
+    return record
+
+
+def test_text_formatter_outputs_safe_diagnostic_fields() -> None:
+    output = TextFormatter().format(diagnostic_record())
+
+    for expected in (
+        "stage=request_build",
+        "reason=protected_body_field",
+        "field=stream",
+        "http_status=429",
+        "retryable=True",
+        "elapsed_ms=12.5",
+        "attempt=2",
+        "exception_type=LLMConfigError",
+        "exception_chain=LLMConfigError <- ValueError",
+        "response_text_length=10",
+        "json_line=1",
+    ):
+        assert expected in output
+    assert "top-secret" not in output
+    assert "must-not-print" not in output
+
+
+def test_json_formatter_outputs_typed_diagnostic_fields() -> None:
+    payload = json.loads(JsonFormatter().format(diagnostic_record()))
+
+    assert payload["stage"] == "request_build"
+    assert payload["field"] == "stream"
+    assert payload["http_status"] == 429
+    assert payload["retryable"] is True
+    assert payload["elapsed_ms"] == 12.5
+    assert payload["attempt"] == 2
+    assert payload["json_position"] == 3
+    assert "private_value" not in payload
+    assert "top-secret" not in payload["error_summary"]
+
+
+def test_diagnostic_fields_reject_invalid_types_and_unsafe_names() -> None:
+    record = diagnostic_record()
+    record.reason = {"unexpected": "object"}
+    record.field = "bad field!"
+    record.attempt = "3"
+    record.retryable = 1
+    record.bytes = True
+
+    payload = json.loads(JsonFormatter().format(record))
+
+    assert "reason" not in payload
+    assert "field" not in payload
+    assert "attempt" not in payload
+    assert "retryable" not in payload
+    assert "bytes" not in payload
+
+
+def test_http_status_accepts_legacy_status_alias() -> None:
+    record = diagnostic_record()
+    record.http_status = None
+    record.status = 503
+
+    payload = json.loads(JsonFormatter().format(record))
+
+    assert payload["http_status"] == 503
+    assert "status" not in payload
+
+
+def test_diagnostic_text_is_bounded() -> None:
+    record = diagnostic_record()
+    record.model = "m" * 1000
+
+    payload = json.loads(JsonFormatter().format(record))
+
+    assert len(payload["model"]) <= 200
+
     assert safe_url("not a url") in ("", "***")

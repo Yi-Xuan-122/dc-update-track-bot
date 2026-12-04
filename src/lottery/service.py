@@ -15,6 +15,7 @@ import json
 import logging
 import random
 import re
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -315,7 +316,9 @@ def _log_quiz_failure(
     provider, model = _quiz_provider_model(llm)
     json_error = _find_json_error(exc)
     error_summary = (
-        bounded_summary(str(exc)) if isinstance(exc, LotteryConfigError) else None
+        bounded_summary(str(exc))
+        if isinstance(exc, (LotteryConfigError, LLMConfigError))
+        else None
     )
     category = getattr(exc, "category", None)
     status = getattr(exc, "status", None)
@@ -341,6 +344,7 @@ def _log_quiz_failure(
         "exception_type": type(exc).__name__,
         "exception_chain": exception_chain_types(exc),
         "error_summary": error_summary,
+        "field": getattr(exc, "field", None),
         "finish_reason": finish_value,
         "response_text_length": response_text_length,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -633,6 +637,21 @@ class LotteryService:
                 started=started,
                 llm=llm,
             )
+            # 请求构建失败也要释放已创建的 LLMService。
+            try:
+                await llm.close()
+            except asyncio.CancelledError:
+                raise
+            except MemoryError:
+                raise
+            except Exception as close_exc:
+                _log_quiz_failure(
+                    attempt=0,
+                    stage="service_close",
+                    exc=close_exc,
+                    started=started,
+                    llm=llm,
+                )
             raise
         last_error: Exception | None = None
         attempt = 0
@@ -676,9 +695,21 @@ class LotteryService:
                         llm=llm,
                         result=result,
                     )
+                    # 确定性本地配置错误不会因重新构建请求而恢复。
+                    if isinstance(exc, LLMConfigError):
+                        raise LotteryConfigError(
+                            "抽奖题目生成的 LLM 配置无效，请检查服务配置。",
+                            reason="llm_config",
+                        ) from exc
+            raise LotteryConfigError("生成题目失败，请稍后重试。") from last_error
         finally:
+            original_error = sys.exc_info()[0] is not None
             try:
                 await llm.close()
+            except asyncio.CancelledError:
+                raise
+            except MemoryError:
+                raise
             except Exception as exc:
                 _log_quiz_failure(
                     attempt=attempt,
@@ -687,8 +718,9 @@ class LotteryService:
                     started=started,
                     llm=llm,
                 )
-                raise
-        raise LotteryConfigError("生成题目失败，请稍后重试。") from last_error
+                # 原始业务异常优先；清理失败只做诊断，不覆盖故障原因。
+                if not original_error:
+                    raise
 
 
     async def create_preview(
@@ -765,6 +797,7 @@ class LotteryService:
         creator_id: int,
         config: LotteryConfig,
         prize_hosting_enabled: bool,
+        expected_config_version: int | None = None,
     ) -> None:
         validate_lottery_config(config)
         await self.repository.update_preview_config(
@@ -774,6 +807,7 @@ class LotteryService:
             prize_hosting_enabled,
             now=self.now(),
             clock=self.now,
+            expected_config_version=expected_config_version,
         )
 
     async def add_prizes(

@@ -67,9 +67,16 @@
    从旧版仓库升级时，先在旧仓库之外运行
    `python scripts/migrate_config.py --source <旧仓库> --output <新目录>`。
    脚本只静态解析旧 `.env` 与旧提示词模块，不执行旧代码，不覆盖旧配置，
-   不修改数据库。迁移完成后按 `migration-report.md` 核对
-   `CHAT_PREFIX_PROMPT_FILE` 与 `CHAT_TOOL_RETRY_PREFIX_PROMPT_FILE` 指向
-   的新文件。
+   不修改数据库。迁移产物位于 `--output` 指定的新目录；核对
+   `migration-report.md` 后，将 `output/.env` 与 `output/config/` 复制到
+   实际运行目录（开发为仓库根目录与 `config/`，生产为部署目录及只读挂载的
+   `config/`）。替换前先备份现有 `.env` 与 `config/`；迁移脚本不会覆盖
+   已存在的输出目录。容器部署需要重新创建 app 容器
+   （`docker compose -f docker-compose.prod.yml up -d --build`）以读取新配置；
+   仅 L1/L2 键可使用热更新，数据库端口等 L3 键必须重启。
+   旧版 `BODY_ARGUMENT` 中的 `stream` 会被迁移脚本识别；如果手工修改配置，
+   应删除该字段并改用 `LLM_STREAM`。预检会以
+   `BODY_ARGUMENT 不能覆盖 stream` 明确拒绝启动。
 
 3. 不要提交 `.env`、`config/`、`src/chat/chat_env.py` 与
    `src/summary/summary_env.py`。这些路径已被 `.gitignore` 与
@@ -168,7 +175,9 @@ python -m pip_audit -r requirements.lock
 ## 10. 安全与限制
 
 - 生产镜像使用 `appuser` 运行，不使用 root。
-- `.env` 通过 `env_file` 注入，不写入镜像。
+- 生产 app 容器通过 `env_file: .env` 获取配置；开发 app 容器不使用
+  `env_file`，通过挂载读取 `/workspace/.env`。两者都不会把 `.env` 写入镜像。
+- 数据库容器只接收 MySQL 初始化变量，不注入 Discord Token 或 LLM Key。
 - `config/` 以只读方式挂载。
 - MySQL 端口不发布到宿主机。
 - 生产 compose 固定 `mysql:8.0` 并使用 `mysql_native_password`。

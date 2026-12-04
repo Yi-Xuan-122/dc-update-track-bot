@@ -15,6 +15,7 @@ from src.llm.media import MediaBlob
 from src.llm.types import (
     FinishReason,
     ImagePart,
+    LLMError,
     LLMResponse,
     Message,
     Role,
@@ -1137,3 +1138,148 @@ async def test_cancelled_acquire_releases_global_semaphore() -> None:
     assert service._users == {}
     await service._global.acquire()
     service._global.release()
+
+
+@pytest.mark.asyncio
+async def test_failed_only_optional_image_rejects_empty_input() -> None:
+    class FailingMedia:
+        settings = SimpleNamespace(max_agent_bytes=1000)
+
+        async def fetch(self, url: str) -> MediaBlob:
+            raise LLMError(
+                "图片超过单图大小上限",
+                category="media",
+                stage="size_limit",
+                reason="single_image",
+            )
+
+    class ImageLLM(RecordingLLM):
+        media = FailingMedia()
+
+    llm = ImageLLM([text_response()])
+    service = AgentService(
+        llm,  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(
+                Message(
+                    role=Role.USER,
+                    parts=(ImagePart(url="https://example.com/a.png"),),
+                ),
+            ),
+            system="system prompt",
+            prefix_prompt="prefix",
+            optional_images=True,
+        ),
+        context(),
+    )
+
+    assert result.state is AgentState.FAILED
+    assert result.error_code == "empty_input"
+    assert llm.requests == []
+
+
+@pytest.mark.asyncio
+async def test_failed_optional_image_keeps_user_text() -> None:
+    class FailingMedia:
+        settings = SimpleNamespace(max_agent_bytes=1000)
+
+        async def fetch(self, url: str) -> MediaBlob:
+            raise LLMError(
+                "图片超过单图大小上限",
+                category="media",
+                stage="size_limit",
+                reason="single_image",
+            )
+
+    class ImageLLM(RecordingLLM):
+        media = FailingMedia()
+
+    llm = ImageLLM([text_response()])
+    service = AgentService(
+        llm,  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(
+                Message(
+                    role=Role.USER,
+                    parts=(
+                        TextPart("请描述这张图"),
+                        ImagePart(url="https://example.com/a.png"),
+                    ),
+                ),
+            ),
+            optional_images=True,
+        ),
+        context(),
+    )
+
+    assert result.state is AgentState.COMPLETED
+    parts = llm.requests[0].messages[-1].parts
+    assert any(
+        isinstance(part, TextPart) and part.text == "请描述这张图"
+        for part in parts
+    )
+    assert any(
+        isinstance(part, TextPart) and part.text.startswith("[图片不可用：")
+        for part in parts
+    )
+
+
+@pytest.mark.asyncio
+async def test_partial_optional_image_failure_keeps_valid_image() -> None:
+    class PartialMedia:
+        settings = SimpleNamespace(max_agent_bytes=1000)
+
+        async def fetch(self, url: str) -> MediaBlob:
+            if url.endswith("bad.png"):
+                raise LLMError(
+                    "图片超过单图大小上限",
+                    category="media",
+                    stage="size_limit",
+                    reason="single_image",
+                )
+            return MediaBlob(
+                data=b"valid-image-bytes",
+                mime_type="image/png",
+                source_url=url,
+            )
+
+    class ImageLLM(RecordingLLM):
+        media = PartialMedia()
+
+    llm = ImageLLM([text_response()])
+    service = AgentService(
+        llm,  # type: ignore[arg-type]
+        FakeTools(),  # type: ignore[arg-type]
+        AgentSettings(),
+    )
+    result = await service.run(
+        AgentRequest(
+            messages=(
+                Message(
+                    role=Role.USER,
+                    parts=(
+                        ImagePart(url="https://example.com/bad.png"),
+                        ImagePart(url="https://example.com/good.png"),
+                    ),
+                ),
+            ),
+            optional_images=True,
+        ),
+        context(),
+    )
+
+    assert result.state is AgentState.COMPLETED
+    parts = llm.requests[0].messages[-1].parts
+    assert len([part for part in parts if isinstance(part, ImagePart)]) == 1
+    assert any(
+        isinstance(part, TextPart) and part.text.startswith("[图片不可用：")
+        for part in parts
+    )

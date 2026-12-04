@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, AsyncIterator, Mapping
 
 from src.config import LLMSettings
@@ -15,8 +16,17 @@ from src.llm.types import (
 )
 
 _PROTECTED_HEADERS = frozenset(
-    {"content-type", "accept", "authorization", "x-api-key", "x-goog-api-key", "anthropic-version"}
+    {
+        "content-type",
+        "accept",
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "anthropic-version",
+    }
 )
+# HTTP 头名称的字符集；预检与运行时使用同一份规则。
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}")
 
 
 class BaseProvider:
@@ -35,6 +45,13 @@ class BaseProvider:
         self.model = model[:-1] if model.endswith("#") else model
         self.base_headers = parse_scalar_mapping(settings.additional_header)
         self.base_body = parse_scalar_mapping(settings.body_argument)
+
+    @staticmethod
+    def static_auth_headers(settings: LLMSettings) -> dict[str, str]:
+        """不实例化 Provider 即可复用的认证头规则。"""
+
+        del settings
+        return {}
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         raise NotImplementedError
@@ -56,7 +73,7 @@ class BaseProvider:
         return f"{base}{path}".replace("{model}", self.model)
 
     def _auth_headers(self) -> dict[str, str]:
-        return {}
+        return self.static_auth_headers(self.settings)
 
     def _headers(self, request: LLMRequest, stream: bool) -> dict[str, str]:
         headers = {
@@ -71,7 +88,12 @@ class BaseProvider:
                     if existing.lower() != lower:
                         continue
                     if headers[existing] != value:
-                        raise LLMConfigError(f"附加请求头不能覆盖 {key}")
+                        raise LLMConfigError(
+                            f"附加请求头不能覆盖 {key}",
+                            stage="request_build",
+                            reason="protected_header_conflict",
+                            field=key,
+                        )
                     headers.pop(existing)
             headers[key] = value
         return headers
@@ -84,11 +106,21 @@ class BaseProvider:
     def _body(self, request: LLMRequest, body: dict[str, Any]) -> dict[str, Any]:
         for key in self.base_body:
             if key in self.protected_body_keys:
-                raise LLMConfigError(f"BODY_ARGUMENT 不能覆盖 {key}")
+                raise LLMConfigError(
+                    f"BODY_ARGUMENT 不能覆盖 {key}",
+                    stage="request_build",
+                    reason="protected_body_field",
+                    field=key,
+                )
         body.update(self.base_body)
         for key in request.extra_body:
             if key in self.protected_body_keys:
-                raise LLMConfigError(f"原生扩展不能覆盖 {key}")
+                raise LLMConfigError(
+                    f"原生扩展不能覆盖 {key}",
+                    stage="request_build",
+                    reason="protected_body_field",
+                    field=key,
+                )
         body.update(request.extra_body)
         return body
 

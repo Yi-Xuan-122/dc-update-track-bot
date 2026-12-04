@@ -334,6 +334,8 @@ _KNOWN_KEYS = frozenset(
         "UPDATE_MENTION_MAX_NUMBER", "UPDATE_MENTION_DELAY", "UPDATES_PER_PAGE",
         "MYSQL_HOST", "MYSQL_PORT", "MYSQL_USER", "MYSQL_PASSWORD",
         "MYSQL_DATABASE", "MYSQL_ROOT_PASSWORD", "POOL_SIZE",
+        # 仅用于开发 Compose 的宿主机端口发布，不参与应用连接。
+        "MYSQL_HOST_PORT",
         "BASE_URL", "MODEL", "LLM_FORMAT", "LLM_ENDPOINT", "LLM_STREAM",
         "LLM_API_KEY", "TOOL_CALL_MODE", "GEMINI_TOOL_CALL", "GEMINI_SEARCH",
         "ADDITIONAL_HEADER", "BODY_ARGUMENT",
@@ -1157,6 +1159,17 @@ def _validate_enabled(config: AppConfig, require_secrets: bool) -> None:
             raise ConfigError("LLM 已启用但缺少 BASE_URL 或 LLM_ENDPOINT")
         if not config.llm.model:
             raise ConfigError("LLM 已启用但缺少 MODEL")
+        # 预检只做本地解析与协议约束检查，不创建 Transport 或 Provider。
+        from src.llm.providers import validate_provider_settings
+        from src.llm.types import LLMConfigError
+
+        try:
+            validate_provider_settings(config.llm)
+        except LLMConfigError as exc:
+            detail = exc.message
+            if exc.field:
+                detail = f"{detail}（字段: {exc.field}）"
+            raise ConfigError(f"LLM 配置无效: {detail}") from exc
 
 
 def load_config(

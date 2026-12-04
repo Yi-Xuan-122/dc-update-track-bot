@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator, Mapping
 
 from src.config import LLMSettings
 from src.llm.providers.base import BaseProvider
-from src.llm.transport import SSEEvent, Transport
+from src.llm.transport import SSEEvent
 from src.llm.types import (
     FinishReason,
     ImagePart,
@@ -33,17 +33,15 @@ from src.llm.types import (
 class GeminiProvider(BaseProvider):
     format_name = "gemini"
     default_base_url = "https://generativelanguage.googleapis.com"
+    protected_body_keys = frozenset(
+        {"contents", "systemInstruction", "tools", "generationConfig", "model"}
+    )
 
-    def __init__(self, settings: LLMSettings, transport: Transport) -> None:
-        super().__init__(settings, transport)
-        self.protected_body_keys = frozenset(
-            {"contents", "systemInstruction", "tools", "generationConfig", "model"}
-        )
-
-    def _auth_headers(self) -> dict[str, str]:
-        if not self.settings.api_key:
+    @staticmethod
+    def static_auth_headers(settings: LLMSettings) -> dict[str, str]:
+        if not settings.api_key:
             return {}
-        return {"x-goog-api-key": self.settings.api_key}
+        return {"x-goog-api-key": settings.api_key}
 
     @staticmethod
     def _tool_schema(parameters: Mapping[str, Any]) -> dict[str, Any]:

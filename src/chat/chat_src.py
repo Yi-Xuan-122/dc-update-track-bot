@@ -283,10 +283,17 @@ class LLM_Chat(commands.Cog):
                 latency = round(time.time() - started, 3)
                 if result.state is not AgentState.COMPLETED:
                     if not result.text:
-                        await message.reply(
-                            f"处理失败: {result.error_code or result.state.value}",
-                            mention_author=False,
-                        )
+                        if result.error_code == "empty_input":
+                            reply = (
+                                "当前消息没有有效内容，"
+                                "请补充文字或重新发送图片。"
+                            )
+                        else:
+                            reply = (
+                                "处理失败: "
+                                f"{result.error_code or result.state.value}"
+                            )
+                        await message.reply(reply, mention_author=False)
                         return
                 raw_reply = result.text
                 if mode == "custom" and "<||reply_end||>" in raw_reply:

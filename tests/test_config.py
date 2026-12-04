@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from src.config import load_config
-from src.config_reload import classify_key, diff_config
+from src.config_reload import classify_key, diff_config, prepare_reload
 from src.core.errors import ConfigError
 
 BASE = {
@@ -154,3 +154,116 @@ def test_classify_key() -> None:
     assert classify_key("logging.queue_capacity") == "L3"
     # 频道白名单属于即时权限，不应触发 LLM 代际切换。
     assert classify_key("llm.allow_channels") == "L1"
+
+
+
+def required_env(**overrides: str) -> dict[str, str]:
+    env = dict(BASE)
+    env.update(
+        {
+            "LLM_CHAT_SETUP": "0",
+            "SUMMARY_SETUP": "0",
+            "LOTTERY_SETUP": "1",
+            "BASE_URL": "https://example.invalid/v1",
+            "MODEL": "test-model",
+            "LLM_API_KEY": "test-key",
+        }
+    )
+    env.update(overrides)
+    return env
+
+
+def load_required(env: dict[str, str]):
+    return load_config(env=env, runtime_file=None, require_secrets=True)
+
+
+def test_provider_preflight_rejects_protected_body_field() -> None:
+    with pytest.raises(ConfigError, match="BODY_ARGUMENT"):
+        load_required(required_env(BODY_ARGUMENT="- stream: false"))
+
+
+def test_provider_preflight_rejects_authorization_conflict() -> None:
+    with pytest.raises(ConfigError, match="Authorization"):
+        load_required(
+            required_env(ADDITIONAL_HEADER="- Authorization: Bearer other")
+        )
+
+
+def test_provider_preflight_accepts_custom_header_and_body() -> None:
+    config = load_required(
+        required_env(
+            ADDITIONAL_HEADER="- X-Request-Source: dcbot",
+            BODY_ARGUMENT="- top_p: 0.9",
+        )
+    )
+    assert config.llm.additional_header.startswith("- X-Request-Source")
+
+
+@pytest.mark.parametrize(
+    ("format_name", "body"),
+    [
+        ("openai", "- max_tokens: 10"),
+        ("gemini", "- generationConfig: {}"),
+        ("anthropic", "- stop_sequences: []"),
+    ],
+)
+def test_provider_preflight_covers_all_formats(
+    format_name: str, body: str
+) -> None:
+    with pytest.raises(ConfigError):
+        load_required(
+            required_env(LLM_FORMAT=format_name, BODY_ARGUMENT=body)
+        )
+
+
+def test_provider_preflight_rejects_duplicate_header_case() -> None:
+    with pytest.raises(ConfigError, match="重复"):
+        load_required(
+            required_env(ADDITIONAL_HEADER="- X-Test: a\n- x-test: b")
+        )
+
+
+def test_invalid_reload_candidate_does_not_publish() -> None:
+    from src.config import get_config, set_config
+
+    current = make()
+    set_config(current)
+
+    with pytest.raises(ConfigError):
+        prepare_reload(
+            current,
+            env=required_env(BODY_ARGUMENT="- stream: false"),
+            runtime_file=None,
+        )
+
+    assert get_config() is current
+
+
+def test_dotenv_reload_reads_latest_values(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("EMBED_TITLE", raising=False)
+    path = tmp_path / ".env"
+    path.write_text("EMBED_TITLE=first\n", encoding="utf-8")
+
+    first = load_config(env=None, runtime_file=None, require_secrets=False)
+    assert first.track.embed_title == "first"
+
+    path.write_text("EMBED_TITLE=second\n", encoding="utf-8")
+    second = load_config(env=None, runtime_file=None, require_secrets=False)
+    assert second.track.embed_title == "second"
+
+
+def test_environment_overrides_dotenv(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("EMBED_TITLE=file\n", encoding="utf-8")
+    monkeypatch.setenv("EMBED_TITLE", "env")
+
+    config = load_config(env=None, runtime_file=None, require_secrets=False)
+
+    assert config.track.embed_title == "env"
+
+
+def test_mysql_host_port_is_separate_from_app_port() -> None:
+    config = make(MYSQL_PORT="3307", MYSQL_HOST_PORT="3308")
+
+    assert config.database.port == 3307

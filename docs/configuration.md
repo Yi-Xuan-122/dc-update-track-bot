@@ -25,6 +25,12 @@
 `custom_tool_prompt.txt`；Summary 启用时校验 `summary_prompt.txt`；
 MCP 启用时校验 `mcp.json`。
 
+启用任一 LLM 功能（Chat、Summary、Lottery）时，还会执行 Provider 静态
+预检：校验 `MODEL`、端点 URL、`ADDITIONAL_HEADER` 与 `BODY_ARGUMENT`
+格式、Header 大小写归一化后的重复、受保护 Header/Body 冲突，以及
+`LLM_API_KEY` 与认证 Header 的一致性。预检不发起网络请求，规则直接复用
+各 Provider 的类属性与认证头静态方法。
+
 ## 2. 加载顺序与优先级
 
 1. 进程环境变量与 `.env` 合并，进程环境变量优先。
@@ -35,6 +41,20 @@ MCP 启用时校验 `mcp.json`。
 `ADMIN_IDS`、`ALLOWED_CHANNELS`、`LLM_ALLOW_CHANNELS` 以注释形式给出，
 复制示例不会清空 `.env` 中已有的管理员与频道白名单。需要覆盖时取消
 注释并填写；显式留空（`KEY=`）才会把对应列表置空。
+
+### 2.1 容器与配置来源
+
+- 开发栈 `docker-compose.yml` 不使用 `env_file` 注入应用容器；容器通过
+  `.:/workspace` 挂载直接读取 `/workspace/.env`。Compose 的变量插值仍使用
+  项目根目录 `.env`，但不会把其他变量注入数据库容器。
+- 生产栈 `docker-compose.prod.yml` 的 app 仍通过 `env_file: .env` 获取完整
+  配置与凭据；`config/` 以只读方式挂载。生产数据库容器只接收
+  `MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_ROOT_PASSWORD`。
+- `MYSQL_PORT` 是应用连接数据库的目标端口，默认 3306。
+  `MYSQL_HOST_PORT` 只用于开发 Compose 把 MySQL 发布到宿主机，默认 3307，
+  不属于应用运行时配置，也不参与热更新。
+- 修改 `.env` 后，L1/L2 热更只重新读取配置快照；端口、数据库与容器级参数
+  按 L3 处理，需要重启进程或重建容器。
 
 不可热更键（`_L3_KEYS`）为：`DISCORD_TOKEN`、`BOT_TOKEN`、`MYSQL_*`、
 `POOL_SIZE`、`TARGET_GUILD_ID`、`TARGET_GUILD_IDS`、`LOTTERY_SETUP`、

@@ -225,11 +225,13 @@ class AgentService:
             )
         try:
             async with asyncio.timeout(remaining):
-                resolved, image_base_bytes = await self._resolve_initial_images(
-                    request.messages,
-                    image_limit,
-                    optional=request.optional_images,
-                    agent_id=agent_id,
+                resolved, image_base_bytes, effective_input = (
+                    await self._resolve_initial_images(
+                        request.messages,
+                        image_limit,
+                        optional=request.optional_images,
+                        agent_id=agent_id,
+                    )
                 )
         except TimeoutError:
             return self._result(
@@ -299,6 +301,28 @@ class AgentService:
                 records=records,
                 error_code="media_budget",
                 message="初始上下文图片超过上限",
+            )
+        if request.optional_images and not effective_input:
+            # 图片全部失败时只剩占位文本，不得把占位符当作业务输入。
+            log.warning(
+                "Agent 当前请求没有有效业务输入 agent=%s",
+                agent_id,
+                extra={
+                    "event": "agent_empty_input",
+                    "agent_id": agent_id,
+                    "stage": "initial_input",
+                    "reason": "media_failure_only",
+                },
+            )
+            return self._result(
+                state,
+                AgentState.FAILED,
+                usage=usage,
+                rounds=0,
+                calls=0,
+                records=records,
+                error_code="empty_input",
+                message="当前消息没有有效内容",
             )
         messages = list(resolved)
         state = _advance(state, AgentState.REQUESTING)
@@ -655,7 +679,7 @@ class AgentService:
         *,
         optional: bool = False,
         agent_id: str = "",
-    ) -> tuple[tuple[Message, ...], int]:
+    ) -> tuple[tuple[Message, ...], int, bool]:
         """解析初始上下文中的 URL 图片，并返回实际字节数。
 
         ``optional=True`` 表示这些图片只是聊天上下文的一部分：可预期的
@@ -669,6 +693,19 @@ class AgentService:
         total = 0
         skipped = 0
         budget_skipped = 0
+        last_user_index: int | None = None
+        for index, message in enumerate(messages):
+            if message.role is Role.USER:
+                last_user_index = index
+        original_text_flags = [
+            any(
+                isinstance(part, TextPart) and part.text.strip()
+                for part in message.parts
+            )
+            for message in messages
+        ]
+        # 没有用户消息时不适用本轮空输入检查。
+        effective_user_input = last_user_index is None
 
         def log_skipped(exc: LLMError) -> None:
             """同一次失败只输出一条 Warning，具体诊断由底层模块负责。"""
@@ -717,11 +754,14 @@ class AgentService:
                     return TextPart(media_failure_placeholder(exc))
                 data = blob.data
                 mime_type = blob.mime_type
+                # MediaService.fetch 返回前已完成大小、签名与解码校验。
+                prevalidated = True
             else:
                 data = image.data or b""
                 mime_type = image.mime_type
+                prevalidated = False
 
-            if optional and max_image_bytes is not None:
+            if optional and not prevalidated and max_image_bytes is not None:
                 try:
                     mime_type = validate_image_bytes(
                         data, mime_type, int(max_image_bytes)
@@ -749,7 +789,7 @@ class AgentService:
             )
 
         resolved: list[Message] = []
-        for message in messages:
+        for index, message in enumerate(messages):
             parts: list[Any] = []
             for part in message.parts:
                 if isinstance(part, ImagePart):
@@ -786,6 +826,11 @@ class AgentService:
                     native=message.native,
                 )
             )
+            if index == last_user_index:
+                # 原始文字不因图片失败而消失；成功图片按 ImagePart 计数。
+                effective_user_input = original_text_flags[index] or any(
+                    isinstance(part, ImagePart) for part in parts
+                )
         if budget_skipped:
             log.warning(
                 "Agent 初始图片预算不足，已跳过 agent=%s count=%s used=%s limit=%s",
@@ -815,7 +860,7 @@ class AgentService:
                     "budget_skipped": budget_skipped,
                 },
             )
-        return tuple(resolved), total
+        return tuple(resolved), total, effective_user_input
 
     async def _execute_tool(self, call: ToolCall, context: ToolContext, snapshot: ToolSnapshot, deadline: float) -> ToolResultRecord:
         remaining = deadline - time.monotonic()

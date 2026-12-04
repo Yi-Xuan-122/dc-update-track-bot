@@ -888,6 +888,7 @@ class LotteryEditModal(ui.Modal):
                 interaction.user.id,
                 config_data,
                 self.event.prize_hosting_enabled,
+                expected_config_version=self.event.config_version,
             )
         except LotteryConfigError as exc:
             await _safe_edit_original(

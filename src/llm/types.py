@@ -40,6 +40,7 @@ class LLMError(Exception):
         retry_after: float | None = None,
         stage: str | None = None,
         reason: str | None = None,
+        field: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -49,11 +50,26 @@ class LLMError(Exception):
         self.retry_after = retry_after
         self.stage = stage
         self.reason = reason
+        self.field = field
 
 
 class LLMConfigError(LLMError):
-    def __init__(self, message: str) -> None:
-        super().__init__(message, category="config", retryable=False)
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str = "request_build",
+        reason: str | None = None,
+        field: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            category="config",
+            retryable=False,
+            stage=stage,
+            reason=reason,
+            field=field,
+        )
 
 
 class LLMProtocolError(LLMError):
@@ -367,18 +383,44 @@ def parse_scalar_mapping(text: str, *, max_lines: int = 256) -> dict[str, Any]:
         raise LLMConfigError("附加配置行数超过上限")
     for line in lines:
         cleaned = line.strip()
-        if not cleaned or not cleaned.startswith("-"):
+        if not cleaned or cleaned.startswith("#"):
             continue
+        if not cleaned.startswith("-"):
+            raise LLMConfigError(
+                "附加配置行必须以 '-' 开头",
+                stage="config_preflight",
+                reason="invalid_line",
+            )
         content = cleaned.lstrip("-").strip()
         key, separator, value = content.partition(":")
         if not separator:
-            continue
+            raise LLMConfigError(
+                "附加配置行缺少冒号",
+                stage="config_preflight",
+                reason="invalid_line",
+            )
         key = key.strip()
         if not key or len(key) > 128:
-            raise LLMConfigError("附加配置键无效")
+            raise LLMConfigError(
+                "附加配置键无效",
+                stage="config_preflight",
+                reason="invalid_key",
+            )
         if key in result:
-            raise LLMConfigError(f"附加配置键重复: {key}")
+            raise LLMConfigError(
+                f"附加配置键重复: {key}",
+                stage="config_preflight",
+                reason="duplicate_key",
+                field=key,
+            )
         value = value.strip()
+        if len(value) > 4096:
+            raise LLMConfigError(
+                "附加配置值过长",
+                stage="config_preflight",
+                reason="value_too_long",
+                field=key,
+            )
         if re.fullmatch(r"-?\d+", value):
             result[key] = int(value)
         elif re.fullmatch(r"-?\d+\.\d+", value):

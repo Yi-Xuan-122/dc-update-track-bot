@@ -26,10 +26,12 @@ services:
     image: mysql:8.0
     container_name: discord_bot_db
     restart: unless-stopped
-    env_file:
-      - .env
+    # MySQL 只接收初始化所需；应用 Token 与 LLM Key 不注入数据库容器。
     environment:
       - MYSQL_DATABASE=${MYSQL_DATABASE}
+      - MYSQL_USER=${MYSQL_USER}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
     # 生产环境不向宿主机发布数据库端口。
     volumes:
       - db_data:/var/lib/mysql

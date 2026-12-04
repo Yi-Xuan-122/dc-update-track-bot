@@ -13,6 +13,7 @@ import json
 import logging
 import logging.handlers
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -49,7 +50,67 @@ _CONTEXT_KEYS = (
     "lottery_id",
     "error_code",
 )
+# 诊断字段白名单：key -> (类型, 字符串上限)。
+# 不直接输出 LogRecord.__dict__，也不记录任意对象 repr。
+_DIAGNOSTIC_FIELDS: dict[str, tuple[str, int | None]] = {
+    "stage": ("text", 128),
+    "reason": ("text", 128),
+    "exception_type": ("text", 128),
+    "exception_chain": ("text", 256),
+    "error_summary": ("text", 512),
+    "http_status": ("int", None),
+    "retryable": ("bool", None),
+    "elapsed_ms": ("number", None),
+    "attempt": ("int", None),
+    "provider": ("text", 64),
+    "model": ("text", 128),
+    "hostname": ("text", 253),
+    "source": ("text", 32),
+    "bytes": ("int", None),
+    "limit": ("int", None),
+    "used_bytes": ("int", None),
+    "skipped_count": ("int", None),
+    "rejected_count": ("int", None),
+    "budget_skipped": ("bool", None),
+    "finish_reason": ("text", 64),
+    "response_text_length": ("int", None),
+    "json_line": ("int", None),
+    "json_column": ("int", None),
+    "json_position": ("int", None),
+    "field": ("text", 64),
+}
+_SAFE_FIELD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _HTTP_CLIENT_LOGGERS = ("httpx", "httpcore", "urllib3")
+
+
+def _diagnostic_value(record: logging.LogRecord, key: str) -> Any:
+    """返回通过类型与长度校验的诊断值；不合法时丢弃。"""
+
+    value = getattr(record, key, None)
+    if key == "http_status" and value is None:
+        # 兼容既有 status 传参；只接受整数 HTTP 状态码。
+        value = getattr(record, "status", None)
+    if value is None:
+        return None
+    kind, limit = _DIAGNOSTIC_FIELDS[key]
+    if kind == "bool":
+        return value if isinstance(value, bool) else None
+    if kind == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+    if kind == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if key == "field":
+        return text if _SAFE_FIELD_NAME.fullmatch(text) else None
+    return redact(text, limit or 256)
 
 
 def silence_http_client_debug() -> None:
@@ -106,6 +167,10 @@ class JsonFormatter(logging.Formatter):
             value = getattr(record, key, None)
             if value is not None:
                 payload[key] = value
+        for key in _DIAGNOSTIC_FIELDS:
+            value = _diagnostic_value(record, key)
+            if value is not None:
+                payload[key] = value
         if record.exc_text:
             payload["exception"] = record.exc_text
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -125,6 +190,10 @@ class TextFormatter(logging.Formatter):
         ]
         for key in _CONTEXT_KEYS:
             value = getattr(record, key, None)
+            if value is not None:
+                parts.append(f"{key}={value}")
+        for key in _DIAGNOSTIC_FIELDS:
+            value = _diagnostic_value(record, key)
             if value is not None:
                 parts.append(f"{key}={value}")
         line = " | ".join(str(part) for part in parts)

@@ -372,11 +372,18 @@ class LotteryRepository:
         *,
         now: datetime.datetime,
         clock: Callable[[], datetime.datetime] | None = None,
+        expected_config_version: int | None = None,
     ) -> None:
         async with self.database.transaction(dict_cursor=True) as cursor:
             row = await self._require_event_row(cursor, lottery_id, lock=True)
             self._require_creator(row, creator_id)
             self._require_lifecycle(row, LotteryLifecycle.PREVIEW, "只有预览状态可修改。")
+            if expected_config_version is not None:
+                current_version = int(row.get("config_version") or 1)
+                if current_version != expected_config_version:
+                    raise LotteryConflict(
+                        "抽奖配置已被其他操作修改，请重新打开修改窗口。"
+                    )
             locked = locked_time(now, clock)
             self._require_preview_not_expired(row, locked)
             legacy = row_is_legacy(row)

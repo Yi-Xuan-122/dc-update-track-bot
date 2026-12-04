@@ -253,3 +253,10 @@ def test_env_example_body_argument_uses_supported_fields() -> None:
     assert "temperature" not in body
     assert "stream" not in body
     assert env.get("LLM_STREAM") == "0"
+
+
+
+def test_env_example_exposes_separate_mysql_ports() -> None:
+    env = _env_example()
+    assert env["MYSQL_PORT"] == "3306"
+    assert env["MYSQL_HOST_PORT"] == "3307"

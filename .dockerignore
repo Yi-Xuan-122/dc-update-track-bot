@@ -1,6 +1,7 @@
 # 构建上下文排除项。开发与生产镜像共用同一上下文：
 # 生产镜像只 COPY main.py 与 src，因此测试与文档不会进入生产镜像。
 .git
+.migration
 .gitignore
 .vscode
 .idea

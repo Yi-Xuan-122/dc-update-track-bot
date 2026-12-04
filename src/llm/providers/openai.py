@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Mapping
 
 from src.config import LLMSettings
 from src.llm.providers.base import BaseProvider
-from src.llm.transport import SSEEvent, Transport
+from src.llm.transport import SSEEvent
 from src.llm.types import (
     FinishReason,
     ImagePart,
@@ -30,27 +30,25 @@ from src.llm.types import (
 class OpenAIProvider(BaseProvider):
     format_name = "openai"
     default_base_url = "https://api.openai.com"
+    protected_body_keys = frozenset(
+        {
+            "model",
+            "messages",
+            "tools",
+            "tool_choice",
+            "stream",
+            "system",
+            "max_tokens",
+            "temperature",
+            "stop",
+        }
+    )
 
-    def __init__(self, settings: LLMSettings, transport: Transport) -> None:
-        super().__init__(settings, transport)
-        self.protected_body_keys = frozenset(
-            {
-                "model",
-                "messages",
-                "tools",
-                "tool_choice",
-                "stream",
-                "system",
-                "max_tokens",
-                "temperature",
-                "stop",
-            }
-        )
-
-    def _auth_headers(self) -> dict[str, str]:
-        if not self.settings.api_key:
+    @staticmethod
+    def static_auth_headers(settings: LLMSettings) -> dict[str, str]:
+        if not settings.api_key:
             return {}
-        return {"Authorization": f"Bearer {self.settings.api_key}"}
+        return {"Authorization": f"Bearer {settings.api_key}"}
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         body = self._build_body(request, stream=False)

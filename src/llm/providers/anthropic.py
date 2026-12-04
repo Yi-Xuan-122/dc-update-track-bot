@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator, Mapping
 
 from src.config import LLMSettings
 from src.llm.providers.base import BaseProvider
-from src.llm.transport import SSEEvent, Transport
+from src.llm.transport import SSEEvent
 from src.llm.types import (
     FinishReason,
     ImagePart,
@@ -35,25 +35,23 @@ _DEFAULT_MAX_TOKENS = 16384
 class AnthropicProvider(BaseProvider):
     format_name = "anthropic"
     default_base_url = "https://api.anthropic.com"
+    protected_body_keys = frozenset(
+        {
+            "model",
+            "messages",
+            "system",
+            "tools",
+            "stream",
+            "temperature",
+            "stop_sequences",
+        }
+    )
 
-    def __init__(self, settings: LLMSettings, transport: Transport) -> None:
-        super().__init__(settings, transport)
-        self.protected_body_keys = frozenset(
-            {
-                "model",
-                "messages",
-                "system",
-                "tools",
-                "stream",
-                "temperature",
-                "stop_sequences",
-            }
-        )
-
-    def _auth_headers(self) -> dict[str, str]:
+    @staticmethod
+    def static_auth_headers(settings: LLMSettings) -> dict[str, str]:
         headers = {"anthropic-version": "2023-06-01"}
-        if self.settings.api_key:
-            headers["x-api-key"] = self.settings.api_key
+        if settings.api_key:
+            headers["x-api-key"] = settings.api_key
         return headers
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
