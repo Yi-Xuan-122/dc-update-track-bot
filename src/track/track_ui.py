@@ -17,6 +17,25 @@ from typing import Any
 import logging
 log = logging.getLogger(__name__)
 
+# MySQL 8.0.19 起使用行别名替代已弃用的 VALUES(column)。使用行别名后，
+# ON DUPLICATE KEY UPDATE 中同时可见原表列与 new_row 列，未限定的列名会触发
+# MySQL 1052（Column ... in field list is ambiguous），因此原表列必须显式限定。
+_TOGGLE_RELEASE_SQL = """
+INSERT INTO thread_subscriptions (user_id, thread_id, guild_id, subscribe_release)
+VALUES (%s, %s, %s, TRUE) AS new_row
+ON DUPLICATE KEY UPDATE
+    subscribe_release = NOT thread_subscriptions.subscribe_release,
+    guild_id = new_row.guild_id
+"""
+
+_TOGGLE_TEST_SQL = """
+INSERT INTO thread_subscriptions (user_id, thread_id, guild_id, subscribe_test)
+VALUES (%s, %s, %s, TRUE) AS new_row
+ON DUPLICATE KEY UPDATE
+    subscribe_test = NOT thread_subscriptions.subscribe_test,
+    guild_id = new_row.guild_id
+"""
+
 
 def _custom_id(interaction: discord.Interaction) -> str | None:
     data: Any = interaction.data
@@ -101,12 +120,9 @@ class SubscriptionView(ui.View):
             await check_and_create_user(bot.db_pool,user_id)
             async with bot.db_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
-                    toggle_sql = """
-                INSERT INTO thread_subscriptions (user_id, thread_id, guild_id, subscribe_release)
-                VALUES (%s, %s, %s, TRUE) AS new_row
-                ON DUPLICATE KEY UPDATE subscribe_release = NOT subscribe_release, guild_id = new_row.guild_id;
-                """
-                    await cursor.execute(toggle_sql, (user_id, thread_id, guild_id))
+                    await cursor.execute(
+                        _TOGGLE_RELEASE_SQL, (user_id, thread_id, guild_id)
+                    )
                     select_sql = "SELECT subscribe_release FROM thread_subscriptions WHERE user_id = %s AND thread_id = %s"
                     await cursor.execute(select_sql, (user_id, thread_id))    
                     result = await cursor.fetchone()
@@ -165,12 +181,9 @@ class SubscriptionView(ui.View):
             await check_and_create_user(bot.db_pool,user_id)
             async with bot.db_pool.acquire() as conn:
                 async with conn.cursor() as cursor:
-                    toggle_sql = """
-                INSERT INTO thread_subscriptions (user_id, thread_id, guild_id, subscribe_test)
-                VALUES (%s, %s, %s, TRUE) AS new_row
-                ON DUPLICATE KEY UPDATE subscribe_test = NOT subscribe_test, guild_id = new_row.guild_id;
-            """
-                    await cursor.execute(toggle_sql, (user_id, thread_id, guild_id))
+                    await cursor.execute(
+                        _TOGGLE_TEST_SQL, (user_id, thread_id, guild_id)
+                    )
                     select_sql = "SELECT subscribe_test FROM thread_subscriptions WHERE user_id = %s AND thread_id = %s"
                     await cursor.execute(select_sql, (user_id, thread_id))
                     result = await cursor.fetchone()
